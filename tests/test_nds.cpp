@@ -431,6 +431,24 @@ void test_save_chip() {
     aux(0x08); CHECK(aux(0, true) == 0xAA);               // IR chip ID
     aux(0x00); aux(0x9F); aux(0); CHECK(aux(0) == 0x40); CHECK(aux(0, true) == 0x13);
 }
+
+// synctest.nds: the IPCSYNC handshake every NitroSDK game does at start-up
+// (Pokemon Platinum hung here). The ARM7 counts 8 -> 0, pausing with the
+// BIOS's WaitByLoop after each number; the ARM9 has to echo each one
+// during that pause. If WaitByLoop takes no time, it never can.
+void test_synctest_rom() {
+    std::printf("[synctest.nds: start-up handshake]\n");
+    std::vector<uint8_t> rom = read_file(DS_SOURCE_DIR "/tools/homebrew/synctest.nds");
+    CHECK(!rom.empty());
+    if (rom.empty()) return;
+    auto nds = std::make_unique<Nds>();
+    Nds& d = *nds;
+    CHECK(d.load_rom(rom) == "");
+    for (int i = 0; i < 30 && d.read9<uint32_t>(0x02300400) != 0x5EC0D0E7u; i++) d.run_frame();
+    CHECK(d.read9<uint32_t>(0x02300400) == 0x5EC0D0E7u);   // got to 0
+    CHECK(d.read9<uint32_t>(0x02300404) < 3);              // without restarting over and over
+    CHECK(d.stop_reason.empty());
+}
 }  // namespace
 
 void run_nds_tests() {
@@ -440,4 +458,5 @@ void run_nds_tests() {
     test_gfxtest_rom();
     test_fxtest_rom();
     test_save_chip();
+    test_synctest_rom();
 }

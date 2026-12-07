@@ -18,7 +18,20 @@ bool Nds::hle_swi(int c, uint32_t n) {
     auto& r = p.r;
 
     switch (n) {
-    case 0x03:  // WaitByLoop(r0 = count): a busy-wait. Nothing to wait for here.
+    case 0x03:  // WaitByLoop(r0 = count): a busy-wait - "subs r0, #1; bne" in the real BIOS.
+        // It has to take time: games use it to give the other CPU a moment
+        // to answer (NitroSDK's start-up handshake hangs if it's instant).
+        // So we run this SWI again and again, one step each, 2 per count.
+        if (!wait_loop_active_[c]) {
+            wait_loop_active_[c] = true;
+            wait_loop_left_[c] = int32_t(r[0]) > 0 ? 2 * uint64_t(r[0]) : 0;
+        }
+        if (wait_loop_left_[c] > 0) {
+            wait_loop_left_[c]--;
+            p.repeat_current_instruction();
+            return true;
+        }
+        wait_loop_active_[c] = false;
         r[0] = 0;
         return true;
 

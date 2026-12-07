@@ -13,3 +13,4 @@ bios/
 *.rar
 !tools/homebrew/gfxtest.nds
 !tools/homebrew/fxtest.nds
+!tools/homebrew/synctest.nds

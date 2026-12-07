@@ -70,6 +70,7 @@ std::string Nds::load_rom(const std::vector<uint8_t>& rom) {
     logged_.clear(); log_budget_ = 60;
     arm9.halted = arm7.halted = false;
     intr_waiting_[0] = intr_waiting_[1] = false;
+    wait_loop_active_[0] = wait_loop_active_[1] = false;
     arm9.irq_line = arm9.wake_line = arm7.irq_line = arm7.wake_line = false;
 
     // Our replacement BIOS: exception vectors + IRQ dispatcher (the BIOS

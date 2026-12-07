@@ -318,6 +318,8 @@ private:
     bool hle_swi(int c, uint32_t number);
     void bios_intr_wait(int c, bool discard_old, uint32_t mask);
     bool intr_waiting_[2] = {};  // inside IntrWait, sleeping until the interrupt
+    bool wait_loop_active_[2] = {};  // inside WaitByLoop...
+    uint64_t wait_loop_left_[2] = {};  // ...with this many steps to go
     std::vector<uint8_t> bios_read_block(int c, uint32_t addr, uint32_t size);
 
     std::set<uint64_t> logged_;  // each unhandled address is reported once
