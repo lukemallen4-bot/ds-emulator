@@ -1,0 +1,8 @@
+build/
+out/
+.vs/
+roms/
+*.nds
+*.sav
+bios/
+*.bin
