@@ -6,7 +6,11 @@ Warm-up project: [chip8](https://github.com/lukemallen4-bot/chip8).
 ## Roadmap
 - [x] Step 0 – Toolchain, SDL2 window, two DS screens, layouts, touch mapping
 - [x] Step 1 – ARM CPU core: registers, flags, modes, condition codes, instruction decoding
-- [ ] Step 2 – ARM + Thumb instructions, verified against test ROMs
+- [ ] Step 2 – Executing instructions
+  - [x] 2a – execution loop, ALU + barrel shifter, MRS/MSR, branches, SWI/undefined
+  - [ ] 2b – loads/stores, multiplies, swap, ARM9 DSP extras
+  - [ ] 2c – Thumb (16-bit) instructions
+  - [ ] 2d – verify against test ROMs
 - [ ] Step 3 – DS memory map, both CPUs (ARM9 + ARM7), BIOS, boot
 - [ ] Step 4 – 2D graphics engines, input, touchscreen
 - [ ] Step 5 – Cartridge, saves, timers, DMA, interrupts

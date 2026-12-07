@@ -1,0 +1,13 @@
+// Runs every test group. Exit code 0 = all passed (CTest uses this).
+#include "check.h"
+
+void run_cpu_tests();   // test_arm_cpu.cpp  (Step 1)
+void run_exec_tests();  // test_arm_exec.cpp (Step 2)
+
+int main() {
+    run_cpu_tests();
+    run_exec_tests();
+    if (failures == 0) std::printf("\nAll %d checks passed.\n", checks);
+    else std::printf("\n%d of %d checks FAILED.\n", failures, checks);
+    return failures == 0 ? 0 : 1;
+}

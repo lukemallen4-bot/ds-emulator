@@ -6,13 +6,9 @@
 
 #include "cpu/arm_cpu.h"
 #include "cpu/arm_decode.h"
-#include <cstdio>
+#include "check.h"
 
 using namespace ds;
-
-static int checks = 0, failures = 0;
-#define CHECK(expr) do { checks++; if (!(expr)) { failures++; \
-    std::printf("  FAIL line %d: %s\n", __LINE__, #expr); } } while (0)
 
 static void test_reset() {
     std::printf("[reset]\n");
@@ -146,12 +142,9 @@ static void test_decoder() {
     }
 }
 
-int main() {
+void run_cpu_tests() {
     test_reset();
     test_banking();
     test_conditions();
     test_decoder();
-    if (failures == 0) std::printf("\nAll %d checks passed.\n", checks);
-    else std::printf("\n%d of %d checks FAILED.\n", failures, checks);
-    return failures == 0 ? 0 : 1;
 }

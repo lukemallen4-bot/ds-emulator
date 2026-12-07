@@ -11,6 +11,7 @@ void ArmCpu::reset(uint32_t reset_vector) {
     // Set directly (no bank swap): there is no "previous mode" at power-on.
     cpsr_ = static_cast<uint32_t>(Mode::Supervisor) | psr::I | psr::F;
     r[15] = reset_vector;
+    exception_base_ = reset_vector;
 }
 
 ArmCpu::Bank ArmCpu::bank_of(Mode m) {

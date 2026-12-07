@@ -22,6 +22,7 @@ FetchContent_MakeAvailable(SDL2)
 add_library(ds_core STATIC
   src/cpu/arm_cpu.cpp
   src/cpu/arm_decode.cpp
+  src/cpu/arm_exec.cpp
 )
 target_include_directories(ds_core PUBLIC src)
 
@@ -31,7 +32,11 @@ target_link_libraries(ds_emulator PRIVATE ds_core SDL2::SDL2main SDL2::SDL2-stat
 
 # Tests: .\build\arm_tests.exe  or  ctest --test-dir build
 enable_testing()
-add_executable(arm_tests tests/test_arm_cpu.cpp)
+add_executable(arm_tests
+  tests/test_main.cpp
+  tests/test_arm_cpu.cpp
+  tests/test_arm_exec.cpp
+)
 target_link_libraries(arm_tests PRIVATE ds_core)
 add_test(NAME arm_tests COMMAND arm_tests)
 

@@ -4,13 +4,19 @@
 //   ARM9 (ARM946E-S, ARMv5TE) - runs the game, 3D, most logic
 //   ARM7 (ARM7TDMI,  ARMv4T)  - sound, touchscreen, Wi-Fi, power
 // They share almost the same instruction set, so one ArmCpu class serves both.
-// Step 1 has no instruction execution yet - that's Step 2.
 #pragma once
 
+#include "cpu/bus.h"
 #include <array>
 #include <cstdint>
 
 namespace ds {
+
+// Which instruction-set version this CPU implements.
+enum class ArmArch : uint8_t {
+    ARMv4T,   // ARM7TDMI (the DS's ARM7)
+    ARMv5TE,  // ARM946E-S (the DS's ARM9) - adds CLZ, BLX, QADD, SMLAxy, ...
+};
 
 // Processor mode. The number is what sits in the low 5 bits of CPSR.
 // Each mode exists so an exception (interrupt, SWI, crash) can run with its
@@ -45,12 +51,24 @@ enum class Cond : uint8_t {
 
 class ArmCpu {
 public:
+    explicit ArmCpu(ArmArch arch = ArmArch::ARMv5TE) : arch_(arch) {}
+    ArmArch arch() const { return arch_; }
+
     // The 16 registers the current mode can see. r13 = SP, r14 = LR, r15 = PC.
+    // While an instruction runs, r15 reads as its address + 8 (see step()).
     std::array<uint32_t, 16> r{};
 
+    Bus* bus = nullptr;  // must be set before step()
+
     // Power-on state: Supervisor mode, IRQ+FIQ off, ARM state, PC at the vector.
-    // ARM7 resets to 0x00000000, ARM9 to 0xFFFF0000.
+    // ARM7 resets to 0x00000000, ARM9 to 0xFFFF0000. Exception vectors
+    // (SWI, undefined, IRQ, ...) sit just after that address.
     void reset(uint32_t reset_vector);
+
+    // Run one instruction. Returns false if it hits something not emulated
+    // yet (PC is left pointing at it, and last_opcode says what it was).
+    bool step();
+    uint32_t last_opcode = 0;
 
     uint32_t cpsr() const { return cpsr_; }
     void set_cpsr(uint32_t value);  // swaps register banks if the mode changes
@@ -78,6 +96,23 @@ public:
     bool condition_passed(uint32_t cond) const;
 
 private:
+    // --- execution (arm_exec.cpp) ---
+    bool execute_arm(uint32_t op);
+    void exec_data_processing(uint32_t op);
+    void exec_psr_read(uint32_t op);
+    void exec_psr_write(uint32_t op);
+    void exec_branch(uint32_t op);
+    void exec_branch_exchange(uint32_t op, bool link);
+    void exec_blx_immediate(uint32_t op);
+    void exec_clz(uint32_t op);
+    void enter_exception(Mode m, uint32_t vector_offset);
+    void write_pc(uint32_t addr);  // jump: aligns the address, ends the step
+
+    ArmArch arch_;
+    uint32_t exception_base_ = 0;
+    uint32_t pc_ = 0;          // address of the instruction being executed
+    bool branched_ = false;    // did this instruction write r15?
+
     // Which set of banked registers each mode uses. User and System share one.
     enum Bank { BankUsr, BankFiq, BankIrq, BankSvc, BankAbt, BankUnd, BankCount };
     static Bank bank_of(Mode m);
