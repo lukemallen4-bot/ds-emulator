@@ -1,6 +1,8 @@
 // The whole DS: both CPUs, all memory, and the hardware around them.
 //   nds.cpp       memory maps, ROM loading, the frame loop, display
 //   nds_io.cpp    I/O registers: interrupts, timers, DMA, IPC, cartridge
+//   nds_gfx.cpp   the 2D graphics engines
+//   nds_spi.cpp   touchscreen, firmware, power chip, cartridge save chip
 //   hle_bios.cpp  BIOS calls (SWIs) done in C++
 #pragma once
 
@@ -33,7 +35,7 @@ enum Irq : int {
     IrqVBlank = 0, IrqHBlank = 1, IrqVCount = 2, IrqTimer0 = 3,  // timers: 3-6
     IrqDma0 = 8,                                                   // DMA: 8-11
     IrqKeypad = 12, IrqIpcSync = 16, IrqIpcSendEmpty = 17, IrqIpcRecvNotEmpty = 18,
-    IrqCartDone = 19,
+    IrqCartDone = 19, IrqSpi = 23,
 };
 
 class Nds;
@@ -77,6 +79,19 @@ public:
     void run_frame();
 
     void set_keys(uint32_t pressed) { keys_ = pressed; }  // Key bits, 1 = pressed
+    // Touchscreen: pen down at (x, y) in bottom-screen pixels, or lifted.
+    void set_touch(bool down, int x = 0, int y = 0);
+
+    // Game saves: the cartridge's save chip. The front end loads the .sav
+    // file after load_rom and writes it back when take_save_changed() says so.
+    enum class SaveType { None, Eeprom512, Eeprom8K, Eeprom64K, Eeprom128K, Flash256K, Flash512K, Flash1M };
+    SaveType save_type() const { return save_.type; }
+    bool save_type_guessed() const { return save_guessed_; }  // unknown game: we guessed
+    static const char* save_type_name(SaveType t);
+    void set_save_type(SaveType t);                            // a fresh, blank chip
+    bool load_save(const std::vector<uint8_t>& file);          // false = unrecognised size
+    const std::vector<uint8_t>& save_data() const { return save_.data; }
+    bool take_save_changed() { bool c = save_.changed; save_.changed = false; return c; }
     const Framebuffer& top_screen() const { return top_; }
     const Framebuffer& bottom_screen() const { return bottom_; }
 
@@ -216,10 +231,59 @@ private:
     uint8_t vram_byte(VramRegion r, uint32_t offset) const;
     uint16_t vram_half(VramRegion r, uint32_t offset) const { return uint16_t(vram_byte(r, offset) | (vram_byte(r, offset + 1) << 8)); }
 
+    // One line of sprites: colour + priority of the front-most sprite pixel,
+    // how it blends (0 = normal, 0xFF = semi-transparent, 1-16 = bitmap
+    // sprite alpha), and the shape of the sprite window.
+    struct ObjLine {
+        uint16_t color[SCREEN_W];
+        uint8_t prio[SCREEN_W];
+        uint8_t blend[SCREEN_W];
+        bool window[SCREEN_W];
+    };
+    enum AffineKind { AffinePlain, AffineExtended, AffineLarge };
     void render_line(int e, int line);
     void render_text_bg(int e, int bg, int line, uint16_t* out);
-    void render_affine_bg(int e, int bg, bool extended, uint16_t* out);
-    void render_sprites(int e, int line, uint16_t* color, uint8_t* prio);
+    void render_affine_bg(int e, int bg, int line, AffineKind kind, uint16_t* out);
+    void render_sprites(int e, int line, ObjLine& obj);
+
+    // --- SPI (nds_spi.cpp) ---
+    uint16_t spicnt_ = 0;
+    uint8_t spidata_ = 0;
+    struct SpiChip { bool selected = false; uint8_t cmd = 0; uint32_t count = 0, addr = 0; };
+    SpiChip pm_, fw_;                       // power management, firmware
+    std::array<uint8_t, 8> pm_regs_{};
+    std::vector<uint8_t> firmware_;
+    int tsc_pos_ = 0;                       // touchscreen: which answer byte is next
+    uint16_t tsc_result_ = 0;
+    bool touch_down_ = false;
+    uint16_t touch_x_ = 0, touch_y_ = 0;    // raw 12-bit readings
+    void spi_control_written();
+    void spi_data_written(uint8_t v);
+    void spi_release();
+    uint8_t power_transfer(uint8_t v);
+    uint8_t firmware_transfer(uint8_t v);
+    uint8_t touch_transfer(uint8_t v);
+    void build_firmware(const uint8_t* user_settings);
+
+    struct SaveChip {
+        SaveType type = SaveType::None;
+        std::vector<uint8_t> data;
+        bool selected = false, write_enable = false, changed = false;
+        uint8_t cmd = 0;
+        uint32_t count = 0, addr = 0, page_pos = 0;
+        bool infrared = false;              // Pokemon HG/SS, B/W: IR chip in front of the flash
+        uint8_t ir_cmd = 0;
+        uint32_t ir_pos = 0;
+    };
+    SaveChip save_;
+    bool save_guessed_ = false;
+    uint8_t auxspidata_ = 0;
+    void choose_save_type();
+    void aux_control_written();
+    void aux_data_written(uint8_t v);
+    void save_release();
+    uint8_t save_transfer(uint8_t v);
+    uint8_t save_chip_transfer(uint8_t v);
 
     // --- BIOS calls (hle_bios.cpp) ---
     bool hle_swi(int c, uint32_t number);

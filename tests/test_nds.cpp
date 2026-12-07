@@ -1,5 +1,6 @@
-// Step 3a tests: the DS memory map, and booting our own homebrew ROM
-// (tools/homebrew/hello.nds) with no window - checking the pixels it draws.
+// DS system tests: the memory map, then booting our own homebrew ROMs
+// (tools/homebrew/*.nds) with no window - checking the pixels they draw and
+// the results they leave in RAM. Plus the save chip, driven directly.
 
 #include "check.h"
 #include "ds/nds.h"
@@ -202,6 +203,210 @@ void test_gfxtest_rom() {
     CHECK(bot(22, 20) == rgb(dim(11 >> 3), dim(10 >> 3), dim(16)));
 }
 
+
+// fxtest.nds (Step 4b): windows, colour effects, mosaic, semi-transparent /
+// window / bitmap sprites, the save chip from the ARM9, and the ARM7's SPI
+// chips (touchscreen, firmware, power). See tools/homebrew/fxtest/*.c.
+void test_fxtest_rom() {
+    std::printf("[fxtest.nds: windows, blending, mosaic, sprites, touch, save chip]\n");
+    std::vector<uint8_t> rom = read_file(DS_SOURCE_DIR "/tools/homebrew/fxtest.nds");
+    CHECK(!rom.empty());
+    if (rom.empty()) return;
+    auto nds = std::make_unique<Nds>();
+    Nds& d = *nds;
+    CHECK(d.load_rom(rom) == "");
+    CHECK(d.save_type() == Nds::SaveType::Flash512K);   // unknown game: the flash guess
+    CHECK(d.save_type_guessed());
+    for (int i = 0; i < 3; i++) d.run_frame();
+    CHECK(d.read9<uint32_t>(0x02300000) == 0x600DF00Du);
+    d.run_frame();
+    CHECK(d.stop_reason.empty());
+    auto top = [&](int x, int y) { return d.top_screen()[size_t(y * SCREEN_W + x)]; };
+    auto bot = [&](int x, int y) { return d.bottom_screen()[size_t(y * SCREEN_W + x)]; };
+    const uint32_t red = rgb(31, 0, 0), green = rgb(0, 31, 0), white = rgb(31, 31, 31), blue = rgb(0, 0, 31);
+
+    // Top: outside the windows, green BG1 is blended half-and-half with red BG0.
+    const uint32_t mix = rgb(15, 15, 0);   // (31*8 + 0*8) / 16 = 15 per channel
+    CHECK(top(100, 100) == mix);
+    CHECK(top(8, 8) == mix);
+    CHECK(top(20, 20) == red);      // window 0: BG0 only
+    CHECK(top(47, 47) == red);
+    CHECK(top(40, 40) == red);      // windows 0 and 1 overlap: window 0 wins
+    CHECK(top(48, 48) == green);    // window 1: BG0 + BG1, but no effects
+    CHECK(top(79, 79) == green);
+    CHECK(top(80, 80) == mix);      // window edges are "up to, not including" X2/Y2
+    CHECK(top(120, 16) == green);   // sprite window (the 16x16 sprite's shape): BG1, no effects
+    CHECK(top(135, 31) == green);
+    CHECK(top(119, 20) == mix);
+    CHECK(top(136, 20) == mix);
+    CHECK(top(125, 32) == mix);
+    CHECK(top(160, 16) == rgb(15, 31, 15));  // semi-transparent white over green: 8/16 each
+    CHECK(top(167, 23) == rgb(15, 31, 15));
+    CHECK(top(168, 16) == mix);
+    CHECK(top(192, 16) == rgb(0, 15, 15));   // bitmap sprite: blue, its own alpha 8/16, over green
+    CHECK(top(199, 23) == rgb(0, 15, 15));
+    CHECK(top(195, 19) == mix);              // its see-through pixel
+
+    // Bottom: 4x4 mosaic - each 4x4 block copies its top-left pixel.
+    CHECK(bot(0, 0) == white);      // tile pixel (0,0)...
+    CHECK(bot(3, 3) == white);      // ...fills the whole block
+    CHECK(bot(1, 0) == white);
+    CHECK(bot(4, 0) == blue);
+    CHECK(bot(0, 4) == blue);
+    CHECK(bot(5, 5) == blue);
+    CHECK(bot(8, 8) == white);      // the next tile's pixel (0,0)
+    CHECK(bot(11, 11) == white);
+    CHECK(bot(12, 8) == blue);
+    const uint32_t bright = rgb(15, 15, 23);  // (0,0,16) brightened 8/16: v + (31-v)*8/16
+    CHECK(bot(32, 0) == bright);    // past BG0: brightened BG1
+    CHECK(bot(200, 150) == bright);
+    CHECK(bot(100, 100) == white);  // mosaic sprite: its pixel (0,0) fills a 4x4 block
+    CHECK(bot(103, 103) == white);
+    CHECK(bot(104, 100) == red);
+    CHECK(bot(100, 104) == red);
+    CHECK(bot(107, 107) == red);
+    CHECK(bot(108, 100) == bright);
+
+    // Save chip, as the ARM9 saw it (see test_save_chip in arm9.c)...
+    const uint32_t save = 0x02300300;
+    CHECK(d.read9<uint32_t>(save + 0) == 1);          // wrote "HI4B" and read it back
+    CHECK(d.read9<uint32_t>(save + 4) == 0);          // write enable off after the write
+    CHECK(d.read9<uint32_t>(save + 8) == 0x204013);   // flash ID: 512 KB
+    CHECK(d.read9<uint32_t>(save + 12) == 0xFF);      // write without write-enable: ignored
+    CHECK(d.read9<uint32_t>(save + 16) == 2);         // status after write enable
+    // ...and as the front end will save it.
+    const std::vector<uint8_t>& sav = d.save_data();
+    CHECK(sav.size() == 512 * 1024);
+    CHECK(sav[0x100] == 'H' && sav[0x101] == 'I' && sav[0x102] == '4' && sav[0x103] == 'B');
+    CHECK(sav[0x0FF] == 0xFF && sav[0x200] == 0xFF);
+    CHECK(d.take_save_changed());
+    CHECK(!d.take_save_changed());                    // reported once
+
+    // ARM7 SPI: firmware and power chip...
+    const uint32_t touch = 0x02300200;
+    CHECK(d.read9<uint32_t>(touch + 12) == 0x0200);   // calibration point 1, read from the firmware
+    CHECK(d.read9<uint32_t>(touch + 16) == 0x0D);     // power register 0: backlights + sound on
+    // ...and the touchscreen: nobody touching...
+    CHECK(d.read9<uint32_t>(touch + 0) == 0);
+    CHECK(d.read9<uint32_t>(touch + 4) == 0xFFF);
+    CHECK((d.read9<uint32_t>(touch + 8) & 0x40) != 0);
+    // ...then the pen at the two calibration points (raw = the firmware's values).
+    d.set_touch(true, 32, 32);
+    d.run_frame();
+    CHECK(d.read9<uint32_t>(touch + 0) == 0x200);
+    CHECK(d.read9<uint32_t>(touch + 4) == 0x200);
+    CHECK((d.read9<uint32_t>(touch + 8) & 0x40) == 0);  // pen down
+    d.set_touch(true, 224, 160);
+    d.run_frame();
+    CHECK(d.read9<uint32_t>(touch + 0) == 0xE00);
+    CHECK(d.read9<uint32_t>(touch + 4) == 0x800);
+    d.set_touch(false);
+    d.run_frame();
+    CHECK(d.read9<uint32_t>(touch + 4) == 0xFFF);
+    CHECK((d.read9<uint32_t>(touch + 8) & 0x40) != 0);
+    CHECK(d.stop_reason.empty());
+
+    // Mode 6 "large bitmap" (engine A only): reuse this machine - the ARM9 is
+    // just looping now. All four big VRAM banks become one 512 KB bitmap,
+    // 512 wide x 1024 tall, one byte (palette index) per pixel.
+    for (uint32_t bank = 0; bank < 4; bank++) d.write9<uint8_t>(0x04000240 + bank, uint8_t(0x81 | (bank << 3)));
+    auto set_px = [&](uint32_t x, uint32_t y, uint8_t index) {
+        uint32_t a = 0x06000000 + y * 512 + x;
+        uint16_t v = d.read9<uint16_t>(a & ~1u);
+        v = (a & 1) ? uint16_t((v & 0x00FF) | (index << 8)) : uint16_t((v & 0xFF00) | index);
+        d.write9<uint16_t>(a & ~1u, v);
+    };
+    set_px(150, 620, 7);    // 620 lines down: past 256 KB, in bank C
+    set_px(355, 10, 5);     // past x = 256
+    d.write9<uint16_t>(0x0500000E, 0x7C1F);   // colour 7: magenta
+    d.write9<uint16_t>(0x0500000A, 0x03E0);   // colour 5: green
+    d.write9<uint16_t>(0x04000050, 0);        // no colour effects
+    d.write9<uint16_t>(0x0400000C, 0);        // BG2CNT: 512x1024
+    d.write9<uint16_t>(0x04000020, 0x100);    // BG2PA = 1 (no scaling)
+    d.write9<uint16_t>(0x04000022, 0);
+    d.write9<uint16_t>(0x04000024, 0);
+    d.write9<uint16_t>(0x04000026, 0x100);    // BG2PD = 1
+    d.write9<uint32_t>(0x04000028, 100 << 8); // BG2X: start 100 pixels in
+    d.write9<uint32_t>(0x0400002C, 600 << 8); // BG2Y: start 600 lines down
+    d.write9<uint32_t>(0x04000000, 0x00010406);  // mode 6, BG2 only
+    d.run_frame();
+    CHECK(top(50, 20) == rgb(31, 0, 31));     // bitmap (150, 620)
+    CHECK(top(51, 20) == rgb(0, 0, 8));       // colour 0: backdrop
+    d.write9<uint32_t>(0x0400002C, 0);        // BG2Y: back to the top
+    d.run_frame();
+    CHECK(top(255, 10) == rgb(0, 31, 0));     // bitmap (355, 10)
+    CHECK(d.stop_reason.empty());
+}
+
+// The save chip without a game: commands sent straight to AUXSPICNT/DATA.
+void test_save_chip() {
+    std::printf("[save chip: EEPROM, flash, .sav files, infrared carts]\n");
+    auto nds = std::make_unique<Nds>();
+    Nds& d = *nds;
+    // One SPI byte; last = let go of the chip afterwards (ends the command).
+    auto aux = [&](uint8_t v, bool last = false) {
+        d.write9<uint16_t>(0x040001A0, last ? 0xA000 : 0xA040);
+        d.write9<uint8_t>(0x040001A2, v);
+        return d.read9<uint8_t>(0x040001A2);
+    };
+
+    // 512-byte EEPROM: one address byte; address bit 8 rides in the command.
+    d.set_save_type(Nds::SaveType::Eeprom512);
+    aux(0x06, true);                                      // write enable
+    aux(0x0A); aux(0x10); aux(0x42, true);                // write, high half: 0x110 = 0x42
+    CHECK(d.save_data()[0x110] == 0x42);
+    aux(0x0B); aux(0x10); CHECK(aux(0, true) == 0x42);    // read, high half
+    aux(0x03); aux(0x10); CHECK(aux(0, true) == 0xFF);    // read, low half: still blank
+    aux(0x06, true);
+    aux(0x02); aux(0x0E); aux(1); aux(2); aux(3, true);   // writes wrap within a 16-byte page
+    CHECK(d.save_data()[0x0E] == 1 && d.save_data()[0x0F] == 2 && d.save_data()[0x00] == 3);
+    aux(0x02); aux(0x20); aux(9, true);                   // write enable was used up
+    CHECK(d.save_data()[0x20] == 0xFF);
+
+    // 64 KB EEPROM: two address bytes.
+    d.set_save_type(Nds::SaveType::Eeprom64K);
+    aux(0x06, true);
+    aux(0x02); aux(0x12); aux(0x34); aux(0xAB); aux(0xCD, true);
+    CHECK(d.save_data()[0x1234] == 0xAB && d.save_data()[0x1235] == 0xCD);
+    aux(0x03); aux(0x12); aux(0x34); CHECK(aux(0) == 0xAB); CHECK(aux(0, true) == 0xCD);
+    aux(0x9F); CHECK(aux(0, true) == 0xFF);               // EEPROMs have no ID command
+
+    // Flash: page program can only clear bits; erase sets them back to 0xFF.
+    d.set_save_type(Nds::SaveType::Flash256K);
+    aux(0x9F); CHECK(aux(0) == 0x20); CHECK(aux(0) == 0x40); CHECK(aux(0, true) == 0x12);
+    aux(0x06, true);
+    aux(0x02); aux(0); aux(0x03); aux(0); aux(0xF0, true);   // program 0x300 = 0xF0
+    aux(0x06, true);
+    aux(0x02); aux(0); aux(0x03); aux(0); aux(0x3C, true);   // 0xF0 & 0x3C = 0x30
+    CHECK(d.save_data()[0x300] == 0x30);
+    aux(0x0B); aux(0); aux(0x03); aux(0); aux(0); CHECK(aux(0, true) == 0x30);  // fast read: dummy byte
+    aux(0x06, true);
+    aux(0xDB); aux(0); aux(0x03); aux(0x80, true);           // erase the page
+    CHECK(d.save_data()[0x300] == 0xFF);
+
+    // .sav files: the size decides the chip; DeSmuME's footer is skipped.
+    CHECK(d.load_save(std::vector<uint8_t>(8 * 1024, 0x11)));
+    CHECK(d.save_type() == Nds::SaveType::Eeprom8K && d.save_data()[5] == 0x11);
+    CHECK(!d.load_save(std::vector<uint8_t>(1000, 0)));
+    std::vector<uint8_t> dsv(64 * 1024, 0x22);
+    const char tag[] = "|-DESMUME SAVE-|";
+    std::vector<uint8_t> footer(122, 0);
+    std::copy(tag, tag + 16, footer.end() - 16);
+    dsv.insert(dsv.end(), footer.begin(), footer.end());
+    CHECK(d.load_save(dsv));
+    CHECK(d.save_type() == Nds::SaveType::Eeprom64K && d.save_data().size() == 64 * 1024);
+
+    // Pokemon carts: known save type, and the infrared chip in front of the
+    // flash (each command starts with an IR byte: 00 = pass through).
+    std::vector<uint8_t> rom = read_file(DS_SOURCE_DIR "/tools/homebrew/fxtest.nds");
+    CHECK(!rom.empty());
+    if (rom.empty()) return;
+    rom[0x0C] = 'I'; rom[0x0D] = 'P'; rom[0x0E] = 'K'; rom[0x0F] = 'E';  // pretend: HeartGold
+    CHECK(d.load_rom(rom) == "");
+    CHECK(d.save_type() == Nds::SaveType::Flash512K && !d.save_type_guessed());
+    aux(0x08); CHECK(aux(0, true) == 0xAA);               // IR chip ID
+    aux(0x00); aux(0x9F); aux(0); CHECK(aux(0) == 0x40); CHECK(aux(0, true) == 0x13);
+}
 }  // namespace
 
 void run_nds_tests() {
@@ -209,4 +414,6 @@ void run_nds_tests() {
     test_hello_rom();
     test_systest_rom();
     test_gfxtest_rom();
+    test_fxtest_rom();
+    test_save_chip();
 }

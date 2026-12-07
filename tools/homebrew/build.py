@@ -3,7 +3,8 @@
 #     python tools/homebrew/build.py
 #   hello.nds    - the D-pad square demo (Step 3a)
 #   systest.nds  - checks interrupts, timers, DMA, IPC, cartridge, BIOS calls (Step 3b)
-#   gfxtest.nds  - a fixed scene for checking the 2D graphics engines (Step 4)
+#   gfxtest.nds  - a fixed scene for checking the 2D graphics engines (Step 4a)
+#   fxtest.nds   - windows, blending, mosaic, special sprites, touchscreen, save chip (Step 4b)
 import os, struct, subprocess, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -171,3 +172,4 @@ def systest_data():
 make_rom("hello", "HELLO DS", "HELO")
 make_rom("systest", "SYSTEST", "SYST", extra=systest_data())
 make_rom("gfxtest", "GFXTEST", "GFXT")
+make_rom("fxtest", "FXTEST", "FXTS")

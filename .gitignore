@@ -12,3 +12,4 @@ bios/
 *.7z
 *.rar
 !tools/homebrew/gfxtest.nds
+!tools/homebrew/fxtest.nds

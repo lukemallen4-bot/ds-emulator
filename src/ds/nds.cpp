@@ -61,6 +61,10 @@ std::string Nds::load_rom(const std::vector<uint8_t>& rom) {
     rebuild_vram_map();
     for (CpuHw& h : hw_) h = CpuHw{};
     romctrl_ = 0; auxspicnt_ = 0; cart_cmd_.fill(0); cart_data_.clear(); cart_pos_ = 0;
+    spicnt_ = 0; spidata_ = 0; pm_ = fw_ = SpiChip{}; tsc_pos_ = 0; tsc_result_ = 0;
+    pm_regs_.fill(0);
+    pm_regs_[0] = 0x0D;                      // power control: sound on, both backlights on
+    touch_down_ = false; auxspidata_ = 0; save_guessed_ = false;
     logged_.clear(); log_budget_ = 60;
     arm9.halted = arm7.halted = false;
     intr_waiting_[0] = intr_waiting_[1] = false;
@@ -100,21 +104,23 @@ std::string Nds::load_rom(const std::vector<uint8_t>& rom) {
     write9<uint16_t>(0x027FFC10, 0x5835);
     write9<uint16_t>(0x027FFC40, 0x0001);    // "booted from cartridge"
 
-    // The firmware's user settings (name, language, touchscreen calibration),
-    // which the BIOS copies to RAM at 0x027FFC80. Games read these.
-    const uint32_t us = 0x027FFC80;
-    write9<uint16_t>(us + 0x00, 5);                     // settings version
-    write9<uint8_t>(us + 0x02, 4);                      // favourite colour
-    write9<uint8_t>(us + 0x03, 1); write9<uint8_t>(us + 0x04, 1);  // birthday: 1 Jan
+    // The firmware's user settings (name, language, touchscreen calibration).
+    // The BIOS copies them to RAM at 0x027FFC80, and games can also read
+    // them from the firmware chip over SPI (nds_spi.cpp) - so both get them.
+    std::array<uint8_t, 0x70> us{};
+    auto put16 = [&](size_t off, uint16_t v) { us[off] = uint8_t(v); us[off + 1] = uint8_t(v >> 8); };
+    put16(0x00, 5);                                     // settings version
+    us[0x02] = 4;                                       // favourite colour
+    us[0x03] = 1; us[0x04] = 1;                         // birthday: 1 Jan
     const char name[] = "DS";
-    for (uint32_t i = 0; i < 2; i++) write9<uint16_t>(us + 0x06 + i * 2, uint16_t(name[i]));
-    write9<uint16_t>(us + 0x1A, 2);                     // name length
+    for (size_t i = 0; i < 2; i++) put16(0x06 + i * 2, uint16_t(name[i]));
+    put16(0x1A, 2);                                     // name length
     // Touchscreen calibration: two reference points (raw ADC value -> pixel).
-    write9<uint16_t>(us + 0x58, 0x0200); write9<uint16_t>(us + 0x5A, 0x0200);
-    write9<uint8_t>(us + 0x5C, 0x20);    write9<uint8_t>(us + 0x5D, 0x20);
-    write9<uint16_t>(us + 0x5E, 0x0E00); write9<uint16_t>(us + 0x60, 0x0800);
-    write9<uint8_t>(us + 0x62, 0xE0);    write9<uint8_t>(us + 0x63, 0xA0);
-    write9<uint16_t>(us + 0x64, 0x0001);                // language: English
+    put16(0x58, 0x0200); put16(0x5A, 0x0200); us[0x5C] = 0x20; us[0x5D] = 0x20;
+    put16(0x5E, 0x0E00); put16(0x60, 0x0800); us[0x62] = 0xE0; us[0x63] = 0xA0;
+    put16(0x64, 0x0001);                                // language: English
+    for (uint32_t i = 0; i < us.size(); i++) write9<uint8_t>(0x027FFC80 + i, us[i]);
+    build_firmware(us.data());
 
     // ARM9 memory setup as the BIOS leaves it: DTCM (16 KB) at 0x03000000,
     // ITCM at 0, both switched on, exception vectors high (0xFFFF0000).
@@ -137,6 +143,7 @@ std::string Nds::load_rom(const std::vector<uint8_t>& rom) {
     arm7.swi_hook = [this](uint32_t n) { return hle_swi(1, n); };
 
     header = h;
+    choose_save_type();   // a blank save chip; the front end then loads the .sav file
     stop_reason.clear();
     stopped9_ = stopped7_ = false;
     frame_count = 0;

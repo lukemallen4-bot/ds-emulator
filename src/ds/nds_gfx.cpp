@@ -1,15 +1,20 @@
-// The 2D graphics engines (Step 4a). Each screen line is built from up to
+// The 2D graphics engines (Steps 4a + 4b). Each screen line is built from up to
 // four background layers and up to 128 sprites, then mixed by priority:
 //
 //   backgrounds - maps of 8x8 tiles ("text"), or rotated/scaled maps
 //                 ("affine"), or plain bitmaps ("extended")
 //   sprites     - movable tiles-based objects (OAM: 128 entries x 8 bytes)
 //
+// Then, per pixel: windows decide which layers may show there, colour
+// effects blend the front pixel with the one below it (or fade it), and
+// master brightness fades the whole screen.
+//
 // Engine A (main) and B (sub) work the same way; A has a few extras (3D,
-// VRAM display). Colours are 15-bit BGR555 until the very end.
+// VRAM display, the large bitmap). Colours are 15-bit BGR555 until the end.
 // Reference: GBATEK "DS Video" chapters.
 
 #include "ds/nds.h"
+#include <algorithm>
 #include <cstring>
 
 namespace ds {
@@ -124,6 +129,38 @@ void Nds::reload_affine_refs(int e, int which) {
 // ===========================================================================
 // One scanline of one engine.
 // ===========================================================================
+namespace {
+
+// "Is v in [a, b)?" for window edges. If a > b the window wraps around the
+// edge of the screen (e.g. X1 = 200, X2 = 50 covers 200-255 and 0-49).
+bool in_window(uint32_t v, uint32_t a, uint32_t b) { return a <= b ? (v >= a && v < b) : (v >= a || v < b); }
+
+// Colour effects, one 5-bit channel at a time (factors are out of 16).
+uint16_t per_channel(uint16_t a, uint16_t b, uint32_t (*f)(uint32_t, uint32_t, uint32_t, uint32_t),
+                     uint32_t k1, uint32_t k2) {
+    uint32_t out = 0;
+    for (uint32_t shift = 0; shift <= 10; shift += 5)
+        out |= std::min<uint32_t>(31, f((a >> shift) & 31, (b >> shift) & 31, k1, k2)) << shift;
+    return uint16_t(out);
+}
+uint16_t alpha_blend(uint16_t top, uint16_t below, uint32_t eva, uint32_t evb) {
+    return per_channel(top, below, [](uint32_t a, uint32_t b, uint32_t ka, uint32_t kb) { return (a * ka + b * kb) / 16; }, eva, evb);
+}
+uint16_t brighten(uint16_t c, uint32_t evy) {
+    return per_channel(c, 0, [](uint32_t a, uint32_t, uint32_t k, uint32_t) { return a + (31 - a) * k / 16; }, evy, 0);
+}
+uint16_t darken(uint16_t c, uint32_t evy) {
+    return per_channel(c, 0, [](uint32_t a, uint32_t, uint32_t k, uint32_t) { return a - a * k / 16; }, evy, 0);
+}
+
+// Mosaic, sideways: every pixel copies the first pixel of its block.
+void horizontal_mosaic(uint16_t* line, uint32_t size) {
+    if (size == 0) return;
+    for (uint32_t x = 0; x < uint32_t(SCREEN_W); x++) line[x] = line[x - x % (size + 1)];
+}
+
+}  // namespace
+
 void Nds::render_line(int e, int line) {
     Engine& g = eng_[size_t(e)];
     const uint32_t dispcnt = g.dispcnt();
@@ -154,48 +191,106 @@ void Nds::render_line(int e, int line) {
         if (!(dispcnt & (0x100u << bg))) continue;
         // Which kind of background each BG is, in each mode:
         //   mode: 0     1      2      3      4      5      6
-        //   BG2:  text  text   affine text   affine ext    big bitmap
+        //   BG0:  text  text   text   text   text   text   text (or 3D)
+        //   BG1:  text  text   text   text   text   text   -
+        //   BG2:  text  text   affine text   affine ext    big bitmap (engine A)
         //   BG3:  text  affine affine ext    ext    ext    -
         if (bg == 0 && e == 0 && (dispcnt & 8)) continue;  // BG0 shows the 3D picture: Step 6
-        if (bg < 2 || (bg == 2 && (mode == 0 || mode == 1 || mode == 3)) || (bg == 3 && mode == 0)) {
+        if (mode == 6) {
+            if (bg == 0) render_text_bg(e, bg, line, layer[bg]);
+            else if (bg == 2 && e == 0) render_affine_bg(e, bg, line, AffineLarge, layer[bg]);
+            else continue;
+        } else if (bg < 2 || (bg == 2 && (mode == 0 || mode == 1 || mode == 3)) || (bg == 3 && mode == 0)) {
             render_text_bg(e, bg, line, layer[bg]);
         } else if (mode <= 5) {
             bool extended = (bg == 3 && mode >= 3) || (bg == 2 && mode == 5);
-            render_affine_bg(e, bg, extended, layer[bg]);
+            render_affine_bg(e, bg, line, extended ? AffineExtended : AffinePlain, layer[bg]);
         } else {
-            continue;  // mode 6 large bitmap / invalid modes: later
+            continue;  // mode 7: invalid
         }
         layer_on[bg] = true;
     }
 
-    uint16_t obj_color[SCREEN_W];
-    uint8_t obj_prio[SCREEN_W];
-    std::fill(obj_color, obj_color + SCREEN_W, TRANSPARENT);
-    std::fill(obj_prio, obj_prio + SCREEN_W, uint8_t(4));
-    if (dispcnt & 0x1000) render_sprites(e, line, obj_color, obj_prio);
+    ObjLine obj;
+    std::fill(std::begin(obj.color), std::end(obj.color), TRANSPARENT);
+    std::fill(std::begin(obj.prio), std::end(obj.prio), uint8_t(4));
+    std::fill(std::begin(obj.blend), std::end(obj.blend), uint8_t(0));
+    std::fill(std::begin(obj.window), std::end(obj.window), false);
+    if (dispcnt & 0x1000) render_sprites(e, line, obj);
 
     uint8_t bg_prio[4];
     for (int bg = 0; bg < 4; bg++) bg_prio[bg] = uint8_t(g.r16(0x08 + 2 * uint32_t(bg)) & 3);
+
+    // --- windows: which layers each pixel may show ---
+    // A mask per pixel: bits 0-3 = BG0-3, bit 4 = sprites, bit 5 = colour effects.
+    // Window 0 beats window 1, which beats the sprite window; everywhere
+    // else uses the "outside" setting. No windows switched on = show all.
+    uint8_t mask[SCREEN_W];
+    if (!(dispcnt & 0xE000)) {
+        std::fill(mask, mask + SCREEN_W, uint8_t(0x3F));
+    } else {
+        std::fill(mask, mask + SCREEN_W, uint8_t(g.regs[0x4A] & 0x3F));        // WINOUT: outside
+        if (dispcnt & 0x8000)                                                 // sprite window
+            for (int x = 0; x < SCREEN_W; x++) if (obj.window[x]) mask[x] = g.regs[0x4B] & 0x3F;
+        for (int w = 1; w >= 0; w--) {
+            if (!(dispcnt & (0x2000u << w))) continue;
+            // WINxH: X2 in the low byte, X1 in the high byte (same for WINxV with Y).
+            const uint32_t x2 = g.regs[0x40 + 2 * w], x1 = g.regs[0x41 + 2 * w];
+            const uint32_t y2 = g.regs[0x44 + 2 * w], y1 = g.regs[0x45 + 2 * w];
+            if (!in_window(uint32_t(line), y1, y2)) continue;
+            const uint8_t inside = g.regs[0x48 + w] & 0x3F;                   // WININ
+            for (int x = 0; x < SCREEN_W; x++) if (in_window(uint32_t(x), x1, x2)) mask[x] = inside;
+        }
+    }
+
+    // --- colour effects (BLDCNT, BLDALPHA, BLDY) ---
+    // BLDCNT bits 0-5: "first target" layers (BG0-3, sprites, backdrop),
+    // bits 6-7: effect (1 = blend with the layer below, 2 = brighter,
+    // 3 = darker), bits 8-13: "second target" layers - what may be underneath.
+    const uint16_t bldcnt = g.r16(0x50), bldalpha = g.r16(0x52);
+    const uint32_t effect = (bldcnt >> 6) & 3;
+    const uint32_t eva = std::min<uint32_t>(bldalpha & 0x1F, 16), evb = std::min<uint32_t>((bldalpha >> 8) & 0x1F, 16);
+    const uint32_t evy = std::min<uint32_t>(g.regs[0x54] & 0x1F, 16);
 
     // Master brightness: fade towards white (mode 1) or black (mode 2).
     const uint16_t mb = g.r16(0x6C);
     const uint32_t mb_mode = mb >> 14, mb_factor = std::min<uint32_t>(mb & 0x1F, 16);
 
+    constexpr int OBJ = 4, BACKDROP = 5;
     for (int x = 0; x < SCREEN_W; x++) {
-        // The front-most pixel wins: lowest priority number first; at equal
-        // priority, sprites are in front of backgrounds, and BG0 in front of BG3.
-        uint16_t c = backdrop;
-        bool found = false;
-        for (uint8_t p = 0; p < 4 && !found; p++) {
-            if (obj_prio[x] == p && obj_color[x] != TRANSPARENT) { c = obj_color[x]; found = true; break; }
-            for (int bg = 0; bg < 4; bg++)
-                if (layer_on[bg] && bg_prio[bg] == p && layer[bg][x] != TRANSPARENT) { c = layer[bg][x]; found = true; break; }
+        // Find the two front-most pixels (blending needs the one underneath
+        // too): lowest priority number first; at equal priority, sprites are
+        // in front of backgrounds, and BG0 in front of BG3. The backdrop is
+        // behind everything.
+        uint16_t col[2] = { backdrop, backdrop };
+        int id[2] = { BACKDROP, BACKDROP };
+        int found = 0;
+        auto take = [&](int which, uint16_t c) { col[found] = c; id[found] = which; found++; };
+        const uint8_t m = mask[x];
+        for (uint8_t p = 0; p < 4 && found < 2; p++) {
+            if ((m & 0x10) && obj.prio[x] == p && obj.color[x] != TRANSPARENT) take(OBJ, obj.color[x]);
+            for (int bg = 0; bg < 4 && found < 2; bg++)
+                if (layer_on[bg] && (m & (1u << bg)) && bg_prio[bg] == p && layer[bg][x] != TRANSPARENT)
+                    take(bg, layer[bg][x]);
         }
-        if (mb_mode == 1 || mb_mode == 2) {
-            uint32_t ch[3] = { c & 0x1Fu, (c >> 5) & 0x1Fu, (c >> 10) & 0x1Fu };
-            for (uint32_t& v : ch) v = (mb_mode == 1) ? v + (31 - v) * mb_factor / 16 : v - v * mb_factor / 16;
-            c = uint16_t(ch[0] | (ch[1] << 5) | (ch[2] << 10));
+
+        uint16_t c = col[0];
+        if (m & 0x20) {
+            const bool below_ok = (bldcnt >> (8 + id[1])) & 1;
+            if (id[0] == OBJ && obj.blend[x] && below_ok) {
+                // Semi-transparent sprites always blend with a second-target
+                // layer below; bitmap sprites bring their own alpha (1-16).
+                const uint32_t a = obj.blend[x] == 0xFF ? eva : obj.blend[x];
+                const uint32_t b = obj.blend[x] == 0xFF ? evb : 16 - a;
+                c = alpha_blend(col[0], col[1], a, b);
+            } else if ((bldcnt >> id[0]) & 1) {
+                if (effect == 1 && below_ok) c = alpha_blend(col[0], col[1], eva, evb);
+                else if (effect == 2) c = brighten(c, evy);
+                else if (effect == 3) c = darken(c, evy);
+            }
         }
+        if (mb_mode == 1) c = brighten(c, mb_factor);
+        else if (mb_mode == 2) c = darken(c, mb_factor);
         out[x] = bgr555_to_argb(c);
     }
 }
@@ -217,6 +312,12 @@ void Nds::render_text_bg(int e, int bg, int line, uint16_t* out) {
     // Extended palettes: 256-colour BGs can pick one of 16 palettes of 256.
     const uint8_t* ext = nullptr;
     if (colors256 && (dispcnt & (1u << 30))) ext = bg_extpal_[size_t(e)][size_t(bg < 2 && (cnt & 0x2000) ? bg + 2 : bg)];
+
+    // Mosaic (BGxCNT bit 6) makes big blocky pixels: lines repeat the
+    // first line of their block, and pixels the first pixel of theirs.
+    const bool mosaic = cnt & 0x40;
+    const uint32_t mos_h = g.regs[0x4C] & 0xF, mos_v = g.regs[0x4C] >> 4;
+    if (mosaic) line -= line % int(mos_v + 1);
 
     const uint32_t y = (uint32_t(line) + vofs) & (height - 1);
     uint32_t entry_tile_x = 0xFFFFFFFFu;  // which map entry we last fetched
@@ -244,12 +345,13 @@ void Nds::render_text_bg(int e, int bg, int line, uint16_t* out) {
         const uint8_t* p = colors256 ? (ext ? ext + palno * 512 : pal) : pal + palno * 32;
         out[x] = uint16_t(p[index * 2] | (p[index * 2 + 1] << 8)) & 0x7FFF;
     }
+    if (mosaic) horizontal_mosaic(out, mos_h);
 }
 
 // Affine (rotate/scale) and "extended" backgrounds (BG2/BG3). Each screen
 // pixel steps through the background by (PA, PC) along the line; each line
 // starts (PB, PD) further on. Values are fixed-point with 8 fraction bits.
-void Nds::render_affine_bg(int e, int bg, bool extended, uint16_t* out) {
+void Nds::render_affine_bg(int e, int bg, int line, AffineKind type, uint16_t* out) {
     Engine& g = eng_[size_t(e)];
     const uint32_t dispcnt = g.dispcnt();
     const int which = bg - 2;
@@ -257,7 +359,7 @@ void Nds::render_affine_bg(int e, int bg, bool extended, uint16_t* out) {
     const int32_t pa = int16_t(g.r16(regs)), pb = int16_t(g.r16(regs + 2));
     const int32_t pc = int16_t(g.r16(regs + 4)), pd = int16_t(g.r16(regs + 6));
     const uint16_t cnt = g.r16(0x08 + 2 * uint32_t(bg));
-    const bool wrap = cnt & 0x2000;
+    const bool wrap = (cnt & 0x2000) && type != AffineLarge;
     const VramRegion region = e == 0 ? VramBgA : VramBgB;
     const uint8_t* pal = &palette_[size_t(e) * 0x400];
     const uint32_t char_base = (e == 0 ? ((dispcnt >> 24) & 7) * 0x10000 : 0) + ((cnt >> 2) & 0xF) * 0x4000u;
@@ -265,9 +367,16 @@ void Nds::render_affine_bg(int e, int bg, bool extended, uint16_t* out) {
 
     // What kind: classic affine (8-bit map), extended with 16-bit map
     // entries, or a 256-colour / direct-colour bitmap.
+    // (Mode 6's "large bitmap" is a 256-colour bitmap of 512x1024 or
+    // 1024x512 that fills all 512 KB of engine A's background VRAM.)
     enum { Affine8, Affine16, Bitmap256, BitmapDirect } kind = Affine8;
     uint32_t w, h;
-    if (!extended || !(cnt & 0x80)) {
+    const bool extended = type == AffineExtended;
+    if (type == AffineLarge) {
+        kind = Bitmap256;
+        w = (cnt & 0x4000) ? 1024 : 512;
+        h = (cnt & 0x4000) ? 512 : 1024;
+    } else if (!extended || !(cnt & 0x80)) {
         kind = extended ? Affine16 : Affine8;
         w = h = 128u << (cnt >> 14);
     } else {
@@ -276,9 +385,14 @@ void Nds::render_affine_bg(int e, int bg, bool extended, uint16_t* out) {
         w = BW[cnt >> 14]; h = BH[cnt >> 14];
     }
     const uint8_t* ext = (kind == Affine16 && (dispcnt & (1u << 30))) ? bg_extpal_[size_t(e)][size_t(bg)] : nullptr;
-    const uint32_t bitmap_base = ((cnt >> 8) & 0x1F) * 0x4000u;
+    const uint32_t bitmap_base = type == AffineLarge ? 0 : ((cnt >> 8) & 0x1F) * 0x4000u;
 
-    int32_t fx = g.ref_x[size_t(which)], fy = g.ref_y[size_t(which)];
+    // The position moves by (PB, PD) every line, so for vertical mosaic we
+    // step back to where the first line of this mosaic block started.
+    const bool mosaic = cnt & 0x40;
+    const uint32_t mos_h = g.regs[0x4C] & 0xF, mos_v = g.regs[0x4C] >> 4;
+    const int32_t back = mosaic ? line % int32_t(mos_v + 1) : 0;
+    int32_t fx = g.ref_x[size_t(which)] - pb * back, fy = g.ref_y[size_t(which)] - pd * back;
     for (int x = 0; x < SCREEN_W; x++, fx += pa, fy += pc) {
         int32_t tx = fx >> 8, ty = fy >> 8;
         if (tx < 0 || ty < 0 || uint32_t(tx) >= w || uint32_t(ty) >= h) {
@@ -317,16 +431,20 @@ void Nds::render_affine_bg(int e, int bg, bool extended, uint16_t* out) {
         }
         out[x] = color;
     }
+    if (mosaic) horizontal_mosaic(out, mos_h);
     g.ref_x[size_t(which)] += pb;  // next line
     g.ref_y[size_t(which)] += pd;
 }
 
 // Sprites. OAM holds 128 entries of 3 attributes (+ a 4th slot used for
 // rotation/scaling parameters):
-//   attr0: Y, affine?, double-size/hidden, mode, 256 colours?, shape
+//   attr0: Y, affine?, double-size/hidden, mode, mosaic, 256 colours?, shape
 //   attr1: X (9-bit signed), flips or affine parameter number, size
-//   attr2: tile number, priority, palette
-void Nds::render_sprites(int e, int line, uint16_t* color, uint8_t* prio) {
+//   attr2: tile number, priority, palette (or alpha, for bitmap sprites)
+// Modes: 0 normal, 1 semi-transparent (blends with what's below),
+// 2 "window" (not drawn - its shape becomes the sprite window), 3 bitmap
+// (16-bit colours straight from VRAM, no tiles or palette).
+void Nds::render_sprites(int e, int line, ObjLine& obj) {
     const uint32_t dispcnt = eng_[size_t(e)].dispcnt();
     const uint8_t* oam = &oam_[size_t(e) * 0x400];
     const uint8_t* pal = &palette_[size_t(e) * 0x400 + 0x200];
@@ -334,6 +452,8 @@ void Nds::render_sprites(int e, int line, uint16_t* color, uint8_t* prio) {
     const VramRegion region = e == 0 ? VramObjA : VramObjB;
     const bool map_1d = dispcnt & 0x10;
     const uint32_t boundary = (dispcnt >> 20) & 3;  // 1D: tile numbers count in 32 << boundary bytes
+    const uint8_t mosaic_reg = eng_[size_t(e)].regs[0x4D];
+    const int mos_h = mosaic_reg & 0xF, mos_v = mosaic_reg >> 4;
     auto u16 = [&](uint32_t off) { return uint16_t(oam[off] | (oam[off + 1] << 8)); };
 
     for (uint32_t i = 0; i < 128; i++) {
@@ -341,19 +461,40 @@ void Nds::render_sprites(int e, int line, uint16_t* color, uint8_t* prio) {
         const bool affine = a0 & 0x100;
         if (!affine && (a0 & 0x200)) continue;   // hidden
         const uint32_t obj_mode = (a0 >> 10) & 3;
-        if (obj_mode == 2 || obj_mode == 3) continue;  // window / bitmap sprites: Step 4b
+        const bool window = obj_mode == 2, bitmap = obj_mode == 3;
+        if (window && !(dispcnt & 0x8000)) continue;  // sprite window switched off
         const uint32_t shape = a0 >> 14, size = a1 >> 14;
         if (shape == 3) continue;
         const int w = OBJ_W[shape][size], h = OBJ_H[shape][size];
         const bool dbl = affine && (a0 & 0x200);
         const int bw = dbl ? w * 2 : w, bh = dbl ? h * 2 : h;   // bounding box on screen
-        const int by = (line - (a0 & 0xFF)) & 0xFF;             // Y wraps at 256
+        int by = (line - (a0 & 0xFF)) & 0xFF;                   // Y wraps at 256
         if (by >= bh) continue;
         int x0 = a1 & 0x1FF;
         if (x0 >= 256) x0 -= 512;                               // 9-bit signed X
         const bool c256 = a0 & 0x2000;
         const uint32_t tile_num = a2 & 0x3FF, palno = a2 >> 12;
         const uint8_t p = uint8_t((a2 >> 10) & 3);
+        if (bitmap && palno == 0) continue;                     // bitmap alpha 0: invisible
+        // How it mixes with what's below (see render_line).
+        const uint8_t blend = bitmap ? uint8_t(palno + 1) : obj_mode == 1 ? uint8_t(0xFF) : uint8_t(0);
+        const bool mosaic = a0 & 0x1000;
+        if (mosaic) by -= std::min(by, line % (mos_v + 1));    // repeat the block's first line
+
+        // Bitmap sprites: where the picture starts, and how wide a row is.
+        // 1D: one after another. 2D: cut from a 128- or 256-pixel-wide bitmap.
+        uint32_t bmp_base = 0, bmp_width = uint32_t(w);
+        if (bitmap) {
+            if (dispcnt & 0x40) {
+                bmp_base = tile_num * (128u << ((dispcnt >> 22) & 1));
+            } else if (dispcnt & 0x20) {
+                bmp_base = (tile_num & 0x1F) * 0x10 + (tile_num & 0x3E0) * 0x80;
+                bmp_width = 256;
+            } else {
+                bmp_base = (tile_num & 0x0F) * 0x10 + (tile_num & 0x3F0) * 0x80;
+                bmp_width = 128;
+            }
+        }
 
         int32_t pa = 256, pb = 0, pc = 0, pd = 256;
         if (affine) {
@@ -362,10 +503,11 @@ void Nds::render_sprites(int e, int line, uint16_t* color, uint8_t* prio) {
             pc = int16_t(u16(group + 22)); pd = int16_t(u16(group + 30));
         }
 
-        for (int bx = 0; bx < bw; bx++) {
-            const int sx = x0 + bx;
+        for (int bx0 = 0; bx0 < bw; bx0++) {
+            const int sx = x0 + bx0;
             if (sx < 0 || sx >= SCREEN_W) continue;
-            if (color[sx] != TRANSPARENT && prio[sx] <= p) continue;  // an earlier sprite is already in front
+            if (!window && obj.color[sx] != TRANSPARENT && obj.prio[sx] <= p) continue;  // an earlier sprite is in front
+            const int bx = mosaic ? bx0 - std::min(bx0, sx % (mos_h + 1)) : bx0;
             int tx, ty;
             if (affine) {   // rotate/scale around the sprite's centre
                 tx = ((pa * (bx - bw / 2) + pb * (by - bh / 2)) >> 8) + w / 2;
@@ -375,26 +517,37 @@ void Nds::render_sprites(int e, int line, uint16_t* color, uint8_t* prio) {
                 tx = (a1 & 0x1000) ? w - 1 - bx : bx;
                 ty = (a1 & 0x2000) ? h - 1 - by : by;
             }
-            // Find the tile: in 1D mapping a sprite's tiles follow each other;
-            // in 2D mapping they're laid out in a 32-tile-wide grid.
-            uint32_t offset;
-            const uint32_t tcol = uint32_t(tx) / 8, trow = uint32_t(ty) / 8;
-            if (map_1d)
-                offset = (tile_num << (5 + boundary)) + (trow * uint32_t(w / 8) + tcol) * (c256 ? 64 : 32);
-            else
-                offset = (c256 ? ((tile_num & ~1u) + trow * 32 + tcol * 2) : (tile_num + trow * 32 + tcol)) * 32;
-            const uint32_t px = uint32_t(tx) & 7, py = uint32_t(ty) & 7;
-            uint32_t index;
-            if (c256) {
-                index = vram_byte(region, offset + py * 8 + px);
+
+            uint16_t color;
+            if (bitmap) {
+                const uint16_t v = vram_half(region, bmp_base + (uint32_t(ty) * bmp_width + uint32_t(tx)) * 2);
+                if (!(v & 0x8000)) continue;                     // bit 15 = visible
+                color = v & 0x7FFF;
             } else {
-                uint8_t b = vram_byte(region, offset + py * 4 + px / 2);
-                index = (px & 1) ? b >> 4 : b & 0xF;
+                // Find the tile: in 1D mapping a sprite's tiles follow each other;
+                // in 2D mapping they're laid out in a 32-tile-wide grid.
+                uint32_t offset;
+                const uint32_t tcol = uint32_t(tx) / 8, trow = uint32_t(ty) / 8;
+                if (map_1d)
+                    offset = (tile_num << (5 + boundary)) + (trow * uint32_t(w / 8) + tcol) * (c256 ? 64 : 32);
+                else
+                    offset = (c256 ? ((tile_num & ~1u) + trow * 32 + tcol * 2) : (tile_num + trow * 32 + tcol)) * 32;
+                const uint32_t px = uint32_t(tx) & 7, py = uint32_t(ty) & 7;
+                uint32_t index;
+                if (c256) {
+                    index = vram_byte(region, offset + py * 8 + px);
+                } else {
+                    uint8_t b = vram_byte(region, offset + py * 4 + px / 2);
+                    index = (px & 1) ? b >> 4 : b & 0xF;
+                }
+                if (!index) continue;
+                if (window) { obj.window[sx] = true; continue; }   // window sprites only mark their shape
+                const uint8_t* pp = c256 ? (ext ? ext + palno * 512 : pal) : pal + palno * 32;
+                color = uint16_t(pp[index * 2] | (pp[index * 2 + 1] << 8)) & 0x7FFF;
             }
-            if (!index) continue;
-            const uint8_t* pp = c256 ? (ext ? ext + palno * 512 : pal) : pal + palno * 32;
-            color[sx] = uint16_t(pp[index * 2] | (pp[index * 2 + 1] << 8)) & 0x7FFF;
-            prio[sx] = p;
+            obj.color[sx] = color;
+            obj.prio[sx] = p;
+            obj.blend[sx] = blend;
         }
     }
 }

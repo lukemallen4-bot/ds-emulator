@@ -37,7 +37,6 @@ bool quiet_register(int c, uint32_t a) {
     } else {
         if (a >= 0x04000400 && a < 0x04000520) return true;   // sound
         if (a >= 0x04800000 && a < 0x04810000) return true;   // Wi-Fi
-        if (a >= 0x040001C0 && a < 0x040001C4) return true;   // SPI (touch, firmware, power)
         if (a >= 0x04000138 && a < 0x0400013C) return true;   // real-time clock
     }
     return (a >= 0x04000132 && a < 0x04000136);              // KEYCNT, RCNT
@@ -349,6 +348,8 @@ uint8_t Nds::io_read(int c, uint32_t addr) {
         return byte16(v, addr);
     }
     case 0x040001A0: case 0x040001A1: return byte16(auxspicnt_, addr);
+    case 0x040001A2: return auxspidata_;                     // save chip's answer
+    case 0x040001A3: return 0;
     case 0x040001A4: case 0x040001A5: case 0x040001A6: case 0x040001A7: return byte32(romctrl_, addr);
     case 0x04000204: case 0x04000205: return byte16(exmemcnt_, addr);
     case 0x04000208: case 0x04000209: case 0x0400020A: case 0x0400020B: return byte32(h.ime, addr);
@@ -372,8 +373,12 @@ uint8_t Nds::io_read(int c, uint32_t addr) {
             uint32_t ext = 0x007F;   // bit 6 = 1: pen not touching; bit 7 = 0: lid open
             if (keys_ & KeyX) ext &= ~1u;
             if (keys_ & KeyY) ext &= ~2u;
+            if (touch_down_) ext &= ~0x40u;
             return byte16(ext, addr);
         }
+        case 0x040001C0: case 0x040001C1: return byte16(spicnt_, addr);  // SPICNT (never busy)
+        case 0x040001C2: return spidata_;
+        case 0x040001C3: return 0;
         case 0x04000241: return wramcnt_;                    // WRAMSTAT
         case 0x04000304: case 0x04000305: return byte16(powcnt2_, addr);
         }
@@ -435,7 +440,9 @@ void Nds::io_write(int c, uint32_t addr, uint8_t value) {
         if (enabling && !h.fifo_in.empty()) raise_irq(c, IrqIpcRecvNotEmpty);
         return;
     }
-    case 0x040001A0: case 0x040001A1: set_byte16(auxspicnt_, addr, value); return;
+    case 0x040001A0: case 0x040001A1: set_byte16(auxspicnt_, addr, value); auxspicnt_ &= 0xE043; aux_control_written(); return;
+    case 0x040001A2: aux_data_written(value); return;        // AUXSPIDATA: one byte to the save chip
+    case 0x040001A3: return;
     case 0x040001A4: case 0x040001A5: case 0x040001A6: case 0x040001A7: {
         uint32_t keep_ready = romctrl_ & 0x00800000u;        // "data ready" is read-only
         set_byte32(romctrl_, addr, value);
@@ -476,6 +483,10 @@ void Nds::io_write(int c, uint32_t addr, uint8_t value) {
             return;
         }
         if (addr == 0x04000304 || addr == 0x04000305) { set_byte16(powcnt2_, addr, value); powcnt2_ &= 0x0003; return; }
+        if (addr == 0x040001C0) { spicnt_ = uint16_t((spicnt_ & 0xFF00) | (value & 0x03)); return; }
+        if (addr == 0x040001C1) { spicnt_ = uint16_t((spicnt_ & 0x00FF) | ((value & 0xCF) << 8)); spi_control_written(); return; }
+        if (addr == 0x040001C2) { spi_data_written(value); return; }   // SPIDATA: one byte to the chip
+        if (addr == 0x040001C3) return;
     }
 
     h.other_io[addr] = value;

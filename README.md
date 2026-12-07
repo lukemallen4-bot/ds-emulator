@@ -14,10 +14,10 @@ Warm-up project: [chip8](https://github.com/lukemallen4-bot/chip8).
 - [ ] Step 3 – Turning two CPUs into a DS
   - [x] 3a – memory map, both CPUs running, ROM loading (direct boot), buttons, VRAM display mode
   - [x] 3b – interrupts, timers, DMA, IPC between the CPUs, cartridge reads, BIOS calls in C++ (no BIOS files needed)
-- [ ] Step 4 – 2D graphics
+- [x] Step 4 – 2D graphics
   - [x] 4a – VRAM bank mapping, both 2D engines: tiled/affine/bitmap backgrounds, sprites, extended palettes, master brightness
-  - [ ] 4b – windows, blending, mosaic, bitmap sprites, touchscreen, save chips
-- [ ] Step 5 – Cartridge, saves, timers, DMA, interrupts
+  - [x] 4b – windows, blending, mosaic, bitmap/window sprites, large bitmap; touchscreen (ARM7 SPI); save chips (EEPROM/flash, .sav files)
+- [ ] Step 5 – cycle timing, remaining DMA modes, real-time clock, keypad IRQ, speed
 - [ ] Step 6 – 3D engine, sound
 - [ ] Step 7 – Steam Deck packaging
 
@@ -71,6 +71,17 @@ Our own test programs (source in `tools/homebrew/`, rebuilt with
   cartridge reads and BIOS calls; a green square per passing test.
 - `gfxtest.nds` – a fixed scene for the 2D engines: tiles, flips, palettes,
   scrolling, priorities, sprites (top); a zoomed, dimmed bitmap (bottom).
+- `fxtest.nds` – windows, blending and special sprites (top); mosaic and
+  brightening (bottom). Also writes to the save chip and reads the
+  touchscreen - check `fxtest.sav` appears next to it.
+
+## Saves
+A game saves to a `.sav` file next to the `.nds` (e.g. `C:\roms\Pokemon.nds`
+→ `C:\roms\Pokemon.sav`), written within a second of the game saving and
+again on exit. It's the raw save chip contents, the same format melonDS uses
+(DeSmuME `.dsv` files load too). The save chip type comes from a short list
+of known games (`src/ds/nds_spi.cpp`: all Pokémon Gen 4/5) or from the size
+of an existing `.sav`; for other games it's a guess, printed in the console.
 
 No BIOS files are needed: the BIOS calls are done in C++ (`src/ds/hle_bios.cpp`),
 with a tiny replacement for the BIOS's interrupt code (`tools/hle_bios/stub.s`).
@@ -82,6 +93,9 @@ with a tiny replacement for the BIOS's interrupt code (`tools/hle_bios/stub.s`).
 | A / B / X / Y | X / Z / S / A | right / bottom / top / left face button |
 | L / R | Q / W | shoulder buttons |
 | Start / Select | Enter / Right Shift or Backspace | Start / Back |
+
+Touchscreen: hold the left mouse button on the bottom screen (on the Steam
+Deck, just touch the screen).
 
 Tab = stacked / side-by-side · F11 = fullscreen · Esc = quit
 

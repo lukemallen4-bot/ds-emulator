@@ -8,7 +8,12 @@
 // Keys:  arrows = D-pad   X = A   Z = B   S = X   A = Y   Q = L   W = R
 //        Enter = Start    Right Shift / Backspace = Select
 //        Tab = stacked / side-by-side   F11 = fullscreen   Esc = quit
+//        Mouse (or the Steam Deck's touchscreen) on the bottom screen = stylus
 // Controllers work too (buttons by position, like a real DS).
+//
+// Saves: game.nds saves to game.sav next to it (written a moment after the
+// game saves, and on exit). Same format as melonDS, so .sav files move
+// between the two.
 
 #include "ds/nds.h"
 #include <SDL.h>
@@ -41,6 +46,14 @@ static Rects layout_rects(Layout layout, int win_w, int win_h) {
 static std::vector<uint8_t> read_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), {});
+}
+
+// "C:\roms\game.nds" -> "C:\roms\game.sav"
+static std::string save_path_for(const std::string& rom_path) {
+    size_t slash = rom_path.find_last_of("/\\");
+    size_t dot = rom_path.find_last_of('.');
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return rom_path + ".sav";
+    return rom_path.substr(0, dot) + ".sav";
 }
 
 // Keyboard and controller -> DS button bits.
@@ -109,8 +122,20 @@ int main(int argc, char** argv) {
     auto nds = std::make_unique<ds::Nds>();  // big (several MB of RAM): heap, not stack
     bool running_game = false;
     std::string status = "drag a .nds file onto this window";
+    std::string save_path;       // where the running game's save goes
+    bool save_pending = false;   // the game wrote to its save chip since we last saved
+
+    auto write_save = [&]() {
+        if (!save_pending || save_path.empty()) return;
+        save_pending = false;
+        const std::vector<uint8_t>& data = nds->save_data();
+        std::ofstream f(save_path, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
+        if (!f) std::printf("Couldn't write the save file %s\n", save_path.c_str());
+    };
 
     auto load = [&](const std::string& path) {
+        write_save();            // don't lose the previous game's save
         std::vector<uint8_t> rom = read_file(path);
         std::string err = rom.empty() ? "couldn't read the file" : nds->load_rom(rom);
         if (err.empty()) {
@@ -118,6 +143,13 @@ int main(int argc, char** argv) {
             status = nds->header.title.empty() ? path : nds->header.title;
             std::printf("Loaded %s (%s): ARM9 %u bytes, ARM7 %u bytes\n", path.c_str(),
                         nds->header.game_code.c_str(), nds->header.arm9.size, nds->header.arm7.size);
+            save_path = save_path_for(path);
+            save_pending = false;
+            std::vector<uint8_t> sav = read_file(save_path);
+            if (!sav.empty() && !nds->load_save(sav))
+                std::printf("%s has a size no save chip has (%zu bytes) - ignoring it\n", save_path.c_str(), sav.size());
+            std::printf("Save chip: %s%s -> %s\n", ds::Nds::save_type_name(nds->save_type()),
+                        nds->save_type_guessed() ? " (a guess: unknown game)" : "", save_path.c_str());
         } else {
             status = "can't load: " + err;
             std::printf("Can't load %s: %s\n", path.c_str(), err.c_str());
@@ -127,6 +159,7 @@ int main(int argc, char** argv) {
 
     SDL_GameController* pad = nullptr;
     Layout layout = Layout::Stacked;
+    Rects rects{};               // where the screens were drawn last time (for the mouse)
     bool quit = false;
 
     // Run the DS at its real speed (59.83 frames a second) whatever the
@@ -176,10 +209,26 @@ int main(int argc, char** argv) {
         if (behind > 0.1) behind = 0.1;  // after a stall, don't try to catch up forever
         if (running_game) {
             nds->set_keys(read_buttons(pad));
+            // Stylus: left mouse button held over the bottom screen. (Mouse
+            // coordinates are in window units; the screens were placed in
+            // renderer pixels, which differ on high-DPI displays.)
+            int mx, my, ww, wh, ow, oh;
+            Uint32 buttons = SDL_GetMouseState(&mx, &my);
+            SDL_GetWindowSize(window, &ww, &wh);
+            SDL_GetRendererOutputSize(renderer, &ow, &oh);
+            mx = ww ? mx * ow / ww : mx;
+            my = wh ? my * oh / wh : my;
+            const SDL_Rect& b = rects.bottom;
+            bool on_screen = mx >= b.x && my >= b.y && mx < b.x + b.w && my < b.y + b.h;
+            if ((buttons & SDL_BUTTON_LMASK) && on_screen && b.w > 0 && b.h > 0)
+                nds->set_touch(true, (mx - b.x) * SCREEN_W / b.w, (my - b.y) * SCREEN_H / b.h);
+            else
+                nds->set_touch(false);
             while (behind >= frame_seconds) {
                 nds->run_frame();
                 behind -= frame_seconds;
                 frames_this_second++;
+                if (nds->take_save_changed()) save_pending = true;
             }
         } else {
             behind = 0;
@@ -194,11 +243,13 @@ int main(int argc, char** argv) {
             if (running_game) title += " - " + std::to_string(fps) + " fps";
             if (!nds->stop_reason.empty()) title += " - STOPPED: " + nds->stop_reason;
             SDL_SetWindowTitle(window, title.c_str());
+            write_save();        // at most once a second, and only if the game saved
         }
 
         int win_w, win_h;
         SDL_GetRendererOutputSize(renderer, &win_w, &win_h);
         Rects r = layout_rects(layout, win_w, win_h);
+        rects = r;
         SDL_UpdateTexture(tex_top, nullptr, nds->top_screen().data(), SCREEN_W * 4);
         SDL_UpdateTexture(tex_bottom, nullptr, nds->bottom_screen().data(), SCREEN_W * 4);
         SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
@@ -208,6 +259,7 @@ int main(int argc, char** argv) {
         SDL_RenderPresent(renderer);  // waits for the monitor's refresh
     }
 
+    write_save();
     if (pad) SDL_GameControllerClose(pad);
     SDL_DestroyTexture(tex_top);
     SDL_DestroyTexture(tex_bottom);
