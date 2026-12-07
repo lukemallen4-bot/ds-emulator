@@ -20,6 +20,7 @@ Warm-up project: [chip8](https://github.com/lukemallen4-bot/chip8).
 - [ ] Step 5 – cycle timing, remaining DMA modes, real-time clock, keypad IRQ, speed
 - [ ] Step 6 – 3D engine, sound
 - [ ] Step 7 – Steam Deck packaging
+- [ ] Step 8 – Web version (Emscripten/WebAssembly): play in a phone browser, touch = stylus, saves in browser storage
 
 ## Build (Windows)
 Needs: Visual Studio 2026 (or 2022) with **Desktop development with C++**
