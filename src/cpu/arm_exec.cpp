@@ -21,27 +21,33 @@ bool ArmCpu::step() {
     // address + 8 in ARM state, + 4 in Thumb state. Games depend on this.
     pc_ = r[15];
     branched_ = false;
-    bool ok;
+    bool ok = true;
 
     if (thumb()) {
         uint16_t op = bus->read16(pc_ & ~1u);
         last_opcode = op;
         r[15] = pc_ + 4;
-        ok = execute_thumb(op);
-        if (ok && !branched_) r[15] = pc_ + 2;
+        (this->*thumb_table_[op >> 6])(op);  // every Thumb opcode is handled
+        if (!branched_) r[15] = pc_ + 2;
     } else {
         uint32_t op = bus->read32(pc_ & ~3u);
         last_opcode = op;
         r[15] = pc_ + 8;
         uint32_t cond = op >> 28;
-        bool run = (cond == 0xF) ? (arch_ == ArmArch::ARMv5TE)  // ARM9: special ops
-                                 : condition_passed(cond);       // ARM7: 1111 = never
-        ok = run ? execute_arm(op) : true;
+        bool run_it = (cond == 0xF) ? (arch_ == ArmArch::ARMv5TE)  // ARM9: special ops
+                                    : condition_passed(cond);       // ARM7: 1111 = never
+        if (run_it) ok = execute_arm(op);
         if (ok && !branched_) r[15] = pc_ + 4;
     }
 
     if (!ok) r[15] = pc_;  // stop on the unknown instruction
     return ok;
+}
+
+bool ArmCpu::run(int count) {
+    for (int i = 0; i < count; i++)
+        if (!step()) return false;
+    return true;
 }
 
 bool ArmCpu::execute_arm(uint32_t op) {
@@ -79,7 +85,10 @@ bool ArmCpu::execute_arm(uint32_t op) {
     case ArmOp::SignedMultiply16:      exec_signed_multiply16(op); return true;
     case ArmOp::CoprocRegisterTransfer: exec_coprocessor_register(op); return true;
     case ArmOp::Breakpoint:            enter_exception(Mode::Abort, 0x0C); return true;
-    case ArmOp::SoftwareInterrupt:     enter_exception(Mode::Supervisor, 0x08); return true;
+    case ArmOp::SoftwareInterrupt:
+        // The DS BIOS reads its function number from bits 16-23 in ARM code.
+        if (!(swi_hook && swi_hook((op >> 16) & 0xFF))) enter_exception(Mode::Supervisor, 0x08);
+        return true;
     // The DS has no coprocessors that use LDC/STC/CDP, so those are undefined.
     case ArmOp::CoprocDataTransfer:
     case ArmOp::CoprocDataOperation:
@@ -100,6 +109,9 @@ void ArmCpu::write_pc(uint32_t addr) {
 void ArmCpu::enter_exception(Mode m, uint32_t vector_offset) {
     uint32_t old_cpsr = cpsr_;
     uint32_t return_addr = pc_ + (thumb() ? 2 : 4);  // the next instruction
+    exception_count++;
+    last_exception_vector = exception_base_ + vector_offset;
+    last_exception_return = return_addr;
     set_mode(m);
     set_spsr(old_cpsr);
     r[14] = return_addr;

@@ -6,3 +6,4 @@ roms/
 *.sav
 bios/
 *.bin
+!tools/homebrew/hello.nds

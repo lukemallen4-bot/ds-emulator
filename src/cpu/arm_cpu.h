@@ -10,6 +10,7 @@
 #include "cpu/cp15.h"
 #include <array>
 #include <cstdint>
+#include <functional>
 
 namespace ds {
 
@@ -62,6 +63,11 @@ public:
     Bus* bus = nullptr;  // must be set before step()
     Cp15 cp15;           // ARM9 only - the ARM7 has no CP15
 
+    // Optional: called for every SWI (BIOS call) with its function number.
+    // Return true if handled in C++ ("high-level emulation"), false to take
+    // the normal exception into the real BIOS.
+    std::function<bool(uint32_t number)> swi_hook;
+
     // Power-on state: Supervisor mode, IRQ+FIQ off, ARM state, PC at the vector.
     // ARM7 resets to 0x00000000, ARM9 to 0xFFFF0000. Exception vectors
     // (SWI, undefined, IRQ, ...) sit just after that address.
@@ -71,6 +77,16 @@ public:
     // yet (PC is left pointing at it, and last_opcode says what it was).
     bool step();
     uint32_t last_opcode = 0;
+
+    // Run up to `count` instructions (faster than calling step() in a loop).
+    // Stops early, returning false, like step().
+    bool run(int count);
+
+    // Bookkeeping for the most recent exception (SWI, undefined, abort...),
+    // so the system can notice crashes without checking every instruction.
+    uint32_t exception_count = 0;
+    uint32_t last_exception_vector = 0;   // where it jumped
+    uint32_t last_exception_return = 0;   // the address it came from (+2/+4)
 
     uint32_t cpsr() const { return cpsr_; }
     void set_cpsr(uint32_t value);  // swaps register banks if the mode changes
@@ -117,10 +133,34 @@ private:
     uint32_t load16(uint32_t addr);
     uint32_t load16_signed(uint32_t addr);
     void load_pc(uint32_t value);  // LDR/LDM into PC (ARM9 can switch to Thumb)
-    // thumb_exec.cpp
-    bool execute_thumb(uint16_t op);
+    // thumb_exec.cpp - one handler per Thumb format, picked by table
+    using ThumbHandler = void (ArmCpu::*)(uint16_t op);
+    static const std::array<ThumbHandler, 1024> thumb_table_;  // built before main() runs
     uint32_t thumb_add(uint32_t a, uint32_t b, uint32_t carry_in);
     uint32_t thumb_sub(uint32_t a, uint32_t b, uint32_t carry_in);
+    void thumb_move_shifted(uint16_t op);
+    void thumb_add_subtract(uint16_t op);
+    void thumb_immediate(uint16_t op);
+    void thumb_alu(uint16_t op);
+    void thumb_hi_register_bx(uint16_t op);
+    void thumb_pc_relative_load(uint16_t op);
+    void thumb_load_store_register(uint16_t op);
+    void thumb_load_store_signed(uint16_t op);
+    void thumb_load_store_immediate(uint16_t op);
+    void thumb_load_store_halfword(uint16_t op);
+    void thumb_sp_relative(uint16_t op);
+    void thumb_load_address(uint16_t op);
+    void thumb_adjust_sp(uint16_t op);
+    void thumb_push_pop(uint16_t op);
+    void thumb_multiple_load_store(uint16_t op);
+    void thumb_conditional_branch(uint16_t op);
+    void thumb_software_interrupt(uint16_t op);
+    void thumb_branch(uint16_t op);
+    void thumb_long_branch_prefix(uint16_t op);
+    void thumb_long_branch_suffix(uint16_t op);
+    void thumb_long_branch_exchange(uint16_t op);
+    void thumb_breakpoint(uint16_t op);
+    void thumb_undefined(uint16_t op);
     // arm_exec_multiply.cpp
     void exec_multiply(uint32_t op);
     void exec_multiply_long(uint32_t op);

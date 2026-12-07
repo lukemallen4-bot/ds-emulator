@@ -28,6 +28,8 @@ add_library(ds_core STATIC
   src/cpu/cp15.cpp
   src/cpu/thumb_decode.cpp
   src/cpu/thumb_exec.cpp
+  src/ds/nds.cpp
+  src/ds/rom.cpp
 )
 target_include_directories(ds_core PUBLIC src)
 
@@ -43,7 +45,10 @@ add_executable(arm_tests
   tests/test_arm_exec.cpp
   tests/test_arm_memory.cpp
   tests/test_thumb.cpp
+  tests/test_nds.cpp
 )
+# Lets the tests find tools/homebrew/hello.nds
+target_compile_definitions(arm_tests PRIVATE DS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(arm_tests PRIVATE ds_core)
 add_test(NAME arm_tests COMMAND arm_tests)
 
