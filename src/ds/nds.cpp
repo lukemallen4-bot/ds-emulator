@@ -1,6 +1,7 @@
 #include "ds/nds.h"
 #include "ds/hle_bios_stub.h"
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
 
 namespace ds {
@@ -61,6 +62,7 @@ std::string Nds::load_rom(const std::vector<uint8_t>& rom) {
     rebuild_vram_map();
     for (CpuHw& h : hw_) h = CpuHw{};
     romctrl_ = 0; auxspicnt_ = 0; cart_cmd_.fill(0); cart_data_.clear(); cart_pos_ = 0;
+    math_ = MathUnit{}; io_trace_pos_.fill(0); pc_sample_pos_ = 0;
     spicnt_ = 0; spidata_ = 0; pm_ = fw_ = SpiChip{}; tsc_pos_ = 0; tsc_result_ = 0;
     pm_regs_.fill(0);
     pm_regs_[0] = 0x0D;                      // power control: sound on, both backlights on
@@ -93,6 +95,29 @@ std::string Nds::load_rom(const std::vector<uint8_t>& rom) {
         write9<uint8_t>(h.arm9.ram_address + i, rom[h.arm9.rom_offset + i]);
     for (uint32_t i = 0; i < h.arm7.size; i++)
         write7<uint8_t>(h.arm7.ram_address + i, rom[h.arm7.rom_offset + i]);
+
+    // The "secure area": the first 2 KB of ARM9 code (ROM 0x4000-0x47FF).
+    // On the cartridge it's encrypted and the BIOS decrypts it while
+    // booting; most dumps have it decrypted already. Decrypted, it starts
+    // with the text "encryObj", which the BIOS swaps for two "undefined
+    // instruction" words (E7FFDEFF) - we do the same.
+    secure_area_note_.clear();
+    if (h.arm9.rom_offset == 0x4000 && rom.size() >= 0x4800) {
+        static constexpr char MARK[] = "encryObj";
+        const uint32_t first = uint32_t(rom[0x4000]) | (rom[0x4001] << 8) | (rom[0x4002] << 16) | (uint32_t(rom[0x4003]) << 24);
+        if (std::memcmp(&rom[0x4000], MARK, 8) == 0) {
+            write9<uint32_t>(h.arm9.ram_address, 0xE7FFDEFF);
+            write9<uint32_t>(h.arm9.ram_address + 4, 0xE7FFDEFF);
+            secure_area_note_ = "secure area: decrypted (ok)";
+        } else if (first == 0xE7FFDEFF) {
+            secure_area_note_ = "secure area: decrypted (ok)";
+        } else if (std::all_of(rom.begin() + 0x4000, rom.begin() + 0x4800, [](uint8_t b) { return b == 0; })) {
+            secure_area_note_ = "secure area: blank (homebrew-style, ok)";
+        } else {
+            secure_area_note_ = "secure area: STILL ENCRYPTED - the first 2 KB of the game's code is scrambled; "
+                                "this dump needs decrypting before direct boot can run it";
+        }
+    }
 
     // The BIOS leaves a copy of the cartridge header near the top of main
     // RAM, plus the cartridge chip ID. Games read these.
@@ -170,6 +195,9 @@ void Nds::run_frame() {
             }
             run_cpu(arm9, stopped9_, "ARM9", ARM9_STEPS_PER_SLICE);
             run_cpu(arm7, stopped7_, "ARM7", ARM7_STEPS_PER_SLICE);
+            pc_samples_[0][pc_sample_pos_ & 4095] = arm9.r[15];   // for debug_report
+            pc_samples_[1][pc_sample_pos_ & 4095] = arm7.r[15];
+            pc_sample_pos_++;
             // Share the line's 2130 bus cycles out evenly over the slices.
             uint32_t cycles = uint32_t(CYCLES_PER_LINE * (slice + 1) / SLICES_PER_LINE -
                                        CYCLES_PER_LINE * slice / SLICES_PER_LINE);
@@ -237,10 +265,13 @@ template <typename T> T Nds::read9(uint32_t addr) {
     case 0x03: if (uint8_t* p = shared_wram9(addr)) return load<T>(p); return 0;
     case 0x04: {
         T v;
-        if (io_read_special<T>(0, addr, v)) return v;
-        uint32_t bytes = 0;
-        for (uint32_t i = 0; i < sizeof(T); i++) bytes |= uint32_t(io_read(0, addr + i)) << (8 * i);
-        return T(bytes);
+        if (!io_read_special<T>(0, addr, v)) {
+            uint32_t bytes = 0;
+            for (uint32_t i = 0; i < sizeof(T); i++) bytes |= uint32_t(io_read(0, addr + i)) << (8 * i);
+            v = T(bytes);
+        }
+        note_io_read(0, addr, uint32_t(v));
+        return v;
     }
     case 0x05: return load<T>(&palette_[addr & 0x7FF]);
     case 0x06: if (uint8_t* p = vram9(addr)) return load<T>(p); return 0;
@@ -331,10 +362,13 @@ template <typename T> T Nds::read7(uint32_t addr) {
         return load<T>(&arm7_wram_[addr & 0xFFFF]);
     case 0x04: {
         T v;
-        if (io_read_special<T>(1, addr, v)) return v;
-        uint32_t bytes = 0;
-        for (uint32_t i = 0; i < sizeof(T); i++) bytes |= uint32_t(io_read(1, addr + i)) << (8 * i);
-        return T(bytes);
+        if (!io_read_special<T>(1, addr, v)) {
+            uint32_t bytes = 0;
+            for (uint32_t i = 0; i < sizeof(T); i++) bytes |= uint32_t(io_read(1, addr + i)) << (8 * i);
+            v = T(bytes);
+        }
+        note_io_read(1, addr, uint32_t(v));
+        return v;
     }
     case 0x06: {  // banks C/D, when VRAMCNT gives them to the ARM7
         const VramPage& page = vram_map_[VramArm7][(addr >> 14) & (vram_map_[VramArm7].size() - 1)];

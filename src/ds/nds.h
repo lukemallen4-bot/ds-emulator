@@ -79,6 +79,10 @@ public:
     void run_frame();
 
     void set_keys(uint32_t pressed) { keys_ = pressed; }  // Key bits, 1 = pressed
+    // A snapshot of where both CPUs are and what they've been reading -
+    // for working out why a game is stuck (the front end prints it on F12).
+    std::string debug_report();
+    const std::string& secure_area_note() const { return secure_area_note_; }
     // Touchscreen: pen down at (x, y) in bottom-screen pixels, or lifted.
     void set_touch(bool down, int x = 0, int y = 0);
 
@@ -178,6 +182,31 @@ private:
         std::unordered_map<uint32_t, uint8_t> other_io;  // registers we just store for now
     };
     std::array<CpuHw, 2> hw_;
+
+    // Maths unit (ARM9 only): 64-bit divider and square root. Answers are
+    // ready instantly here (the real one takes a few dozen cycles).
+    struct MathUnit {
+        uint16_t divcnt = 0, sqrtcnt = 0;
+        uint64_t numer = 0, denom = 0, quot = 0, rem = 0;
+        uint64_t sqrt_param = 0;
+        uint32_t sqrt_result = 0;
+    };
+    MathUnit math_;
+    void run_divider();
+    void run_sqrt();
+    bool math_read(uint32_t addr, uint8_t& out) const;
+    bool math_write(uint32_t addr, uint8_t value);
+
+    // Debugging aid (nds_debug.cpp): what each CPU has been doing lately.
+    struct IoRead { uint32_t addr, value; };
+    std::array<std::array<IoRead, 32>, 2> io_trace_{};
+    std::array<uint32_t, 2> io_trace_pos_{};
+    std::array<std::array<uint32_t, 4096>, 2> pc_samples_{};
+    uint32_t pc_sample_pos_ = 0;
+    void note_io_read(int c, uint32_t addr, uint32_t value) {
+        io_trace_[size_t(c)][io_trace_pos_[size_t(c)]++ & 31] = { addr, value };
+    }
+    std::string secure_area_note_;
 
     // Interrupts
     void raise_irq(int c, int bit);

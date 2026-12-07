@@ -97,6 +97,6 @@ with a tiny replacement for the BIOS's interrupt code (`tools/hle_bios/stub.s`).
 Touchscreen: hold the left mouse button on the bottom screen (on the Steam
 Deck, just touch the screen).
 
-Tab = stacked / side-by-side · F11 = fullscreen · Esc = quit
+Tab = stacked / side-by-side · F11 = fullscreen · F12 = debug report in the console · Esc = quit
 
 Game files, BIOS and firmware dumps are never committed (see `.gitignore`).

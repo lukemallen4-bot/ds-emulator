@@ -8,6 +8,7 @@
 // Keys:  arrows = D-pad   X = A   Z = B   S = X   A = Y   Q = L   W = R
 //        Enter = Start    Right Shift / Backspace = Select
 //        Tab = stacked / side-by-side   F11 = fullscreen   Esc = quit
+//        F12 = print a debug report (where the CPUs are) to the console
 //        Mouse (or the Steam Deck's touchscreen) on the bottom screen = stylus
 // Controllers work too (buttons by position, like a real DS).
 //
@@ -148,6 +149,7 @@ int main(int argc, char** argv) {
             std::vector<uint8_t> sav = read_file(save_path);
             if (!sav.empty() && !nds->load_save(sav))
                 std::printf("%s has a size no save chip has (%zu bytes) - ignoring it\n", save_path.c_str(), sav.size());
+            if (!nds->secure_area_note().empty()) std::printf("%s\n", nds->secure_area_note().c_str());
             std::printf("Save chip: %s%s -> %s\n", ds::Nds::save_type_name(nds->save_type()),
                         nds->save_type_guessed() ? " (a guess: unknown game)" : "", save_path.c_str());
         } else {
@@ -194,6 +196,10 @@ int main(int argc, char** argv) {
                 if (e.key.keysym.sym == SDLK_ESCAPE) quit = true;
                 if (e.key.keysym.sym == SDLK_TAB)
                     layout = (layout == Layout::Stacked) ? Layout::SideBySide : Layout::Stacked;
+                if (e.key.keysym.sym == SDLK_F12 && running_game) {
+                    std::printf("%s\n", nds->debug_report().c_str());
+                    std::fflush(stdout);
+                }
                 if (e.key.keysym.sym == SDLK_F11) {
                     bool fs = SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
                     SDL_SetWindowFullscreen(window, fs ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
@@ -229,6 +235,13 @@ int main(int argc, char** argv) {
                 behind -= frame_seconds;
                 frames_this_second++;
                 if (nds->take_save_changed()) save_pending = true;
+                // Ten seconds in and the top screen still switched off? Probably
+                // stuck: print a report without being asked.
+                if (nds->frame_count == 600 && (nds->top_screen()[0] == 0xFFFFFFFFu)) {
+                    std::printf("Still a blank screen after 10 seconds - automatic report:\n%s\n",
+                                nds->debug_report().c_str());
+                    std::fflush(stdout);
+                }
             }
         } else {
             behind = 0;

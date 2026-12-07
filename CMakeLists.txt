@@ -32,6 +32,7 @@ add_library(ds_core STATIC
   src/ds/nds_io.cpp
   src/ds/nds_gfx.cpp
   src/ds/nds_spi.cpp
+  src/ds/nds_debug.cpp
   src/ds/hle_bios.cpp
   src/ds/rom.cpp
 )

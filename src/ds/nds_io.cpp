@@ -6,6 +6,7 @@
 // c = 0 for the ARM9, 1 for the ARM7.
 
 #include "ds/nds.h"
+#include <climits>
 #include <cstdio>
 
 namespace ds {
@@ -33,7 +34,6 @@ bool quiet_register(int c, uint32_t a) {
     if (c == 0) {
         if (a >= 0x04000320 && a < 0x040006A4) return true;   // 3D engine
         if (a >= 0x040000E0 && a < 0x040000F0) return true;   // DMA fill values
-        if (a >= 0x04000280 && a < 0x040002C0) return true;   // divider / square root unit
     } else {
         if (a >= 0x04000400 && a < 0x04000520) return true;   // sound
         if (a >= 0x04800000 && a < 0x04810000) return true;   // Wi-Fi
@@ -279,6 +279,82 @@ uint32_t Nds::cart_read_word() {
 }
 
 // ===========================================================================
+// Maths unit (ARM9). The ARM has no divide instruction, so the DS has a
+// hardware divider and square root next to the CPU. Games write the inputs
+// and read the answer - NitroSDK uses it for every division.
+//   0x280 DIVCNT   mode: 0 = 32/32 bit, 1 = 64/32, 2 = 64/64; bit 14 = divided by 0
+//   0x290 numerator (64)   0x298 denominator (64)
+//   0x2A0 quotient (64)    0x2A8 remainder (64)
+//   0x2B0 SQRTCNT  mode: 0 = 32-bit input, 1 = 64-bit
+//   0x2B4 square root (32) 0x2B8 input (64)
+// ===========================================================================
+void Nds::run_divider() {
+    MathUnit& m = math_;
+    const uint32_t mode = m.divcnt & 3;
+    // 32-bit modes only look at the low halves (as signed numbers).
+    const int64_t num = mode == 0 ? int64_t(int32_t(m.numer)) : int64_t(m.numer);
+    const int64_t den = mode == 2 ? int64_t(m.denom) : int64_t(int32_t(m.denom));
+    if (m.denom == 0) m.divcnt |= 0x4000; else m.divcnt &= ~0x4000;
+    if (den == 0) {            // what the hardware gives: +-1, remainder = numerator
+        m.quot = num < 0 ? 1 : uint64_t(-1);
+        if (mode == 0) m.quot = num < 0 ? 0xFFFFFFFF00000001ull : 0x00000000FFFFFFFFull;
+        m.rem = uint64_t(num);
+    } else if (num == INT64_MIN && den == -1) {   // too big to fit: wraps
+        m.quot = uint64_t(num);
+        m.rem = 0;
+    } else if (mode == 0 && num == INT32_MIN && den == -1) {
+        m.quot = 0x80000000ull;
+        m.rem = 0;
+    } else {
+        m.quot = uint64_t(num / den);
+        m.rem = uint64_t(num % den);
+    }
+}
+
+void Nds::run_sqrt() {
+    MathUnit& m = math_;
+    uint64_t v = (m.sqrtcnt & 1) ? m.sqrt_param : (m.sqrt_param & 0xFFFFFFFFu);
+    // Integer square root, bit by bit (exact; floating point isn't for 64-bit values).
+    uint64_t result = 0, bit = 1ull << 62;
+    while (bit > v) bit >>= 2;
+    while (bit) {
+        if (v >= result + bit) { v -= result + bit; result = (result >> 1) + bit; }
+        else result >>= 1;
+        bit >>= 2;
+    }
+    m.sqrt_result = uint32_t(result);
+}
+
+bool Nds::math_read(uint32_t addr, uint8_t& out) const {
+    const MathUnit& m = math_;
+    auto b64 = [&](uint64_t v, uint32_t base) { return uint8_t(v >> (8 * (addr - base))); };
+    if (addr >= 0x04000280 && addr < 0x04000282) { out = byte16(m.divcnt, addr); return true; }
+    if (addr >= 0x04000290 && addr < 0x04000298) { out = b64(m.numer, 0x04000290); return true; }
+    if (addr >= 0x04000298 && addr < 0x040002A0) { out = b64(m.denom, 0x04000298); return true; }
+    if (addr >= 0x040002A0 && addr < 0x040002A8) { out = b64(m.quot, 0x040002A0); return true; }
+    if (addr >= 0x040002A8 && addr < 0x040002B0) { out = b64(m.rem, 0x040002A8); return true; }
+    if (addr >= 0x040002B0 && addr < 0x040002B2) { out = byte16(m.sqrtcnt, addr); return true; }
+    if (addr >= 0x040002B4 && addr < 0x040002B8) { out = byte32(m.sqrt_result, addr); return true; }
+    if (addr >= 0x040002B8 && addr < 0x040002C0) { out = b64(m.sqrt_param, 0x040002B8); return true; }
+    if (addr >= 0x04000280 && addr < 0x040002C0) { out = 0; return true; }
+    return false;
+}
+
+bool Nds::math_write(uint32_t addr, uint8_t v) {
+    MathUnit& m = math_;
+    auto set64 = [&](uint64_t& reg, uint32_t base) {
+        const uint32_t shift = 8 * (addr - base);
+        reg = (reg & ~(0xFFull << shift)) | (uint64_t(v) << shift);
+    };
+    if (addr == 0x04000280) { m.divcnt = uint16_t((m.divcnt & 0xFF00) | (v & 3)); run_divider(); return true; }
+    if (addr >= 0x04000290 && addr < 0x04000298) { set64(m.numer, 0x04000290); run_divider(); return true; }
+    if (addr >= 0x04000298 && addr < 0x040002A0) { set64(m.denom, 0x04000298); run_divider(); return true; }
+    if (addr == 0x040002B0) { m.sqrtcnt = v & 1; run_sqrt(); return true; }
+    if (addr >= 0x040002B8 && addr < 0x040002C0) { set64(m.sqrt_param, 0x040002B8); run_sqrt(); return true; }
+    return addr >= 0x04000280 && addr < 0x040002C0;   // results, unused bytes: read-only
+}
+
+// ===========================================================================
 // Accesses that must be handled whole, not byte by byte.
 // ===========================================================================
 template <typename T> bool Nds::io_read_special(int c, uint32_t addr, T& out) {
@@ -362,6 +438,7 @@ uint8_t Nds::io_read(int c, uint32_t addr) {
         // 2D engine registers (DISPSTAT/VCOUNT at 0x04-0x07 aren't part of them)
         if (addr < 0x04000070 && (addr < 0x04000004 || addr >= 0x04000008)) return eng_[0].regs[addr & 0x7F];
         if (addr >= 0x04001000 && addr < 0x04001070) return eng_[1].regs[addr & 0x7F];
+        if (uint8_t v; math_read(addr, v)) return v;
         switch (addr) {
         case 0x04000247: return wramcnt_;
         case 0x04000304: case 0x04000305: return byte16(powcnt1_, addr);
@@ -470,6 +547,7 @@ void Nds::io_write(int c, uint32_t addr, uint8_t value) {
         if (addr >= 0x04001000 && addr < 0x04001070) {
             eng_[1].regs[addr & 0x7F] = value; engine_reg_written(1, addr & 0x7F); return;
         }
+        if (math_write(addr, value)) return;
         if (addr == 0x04000247) { wramcnt_ = value & 3; return; }
         if (addr >= 0x04000240 && addr <= 0x04000249) {
             vramcnt_[addr <= 0x04000246 ? addr - 0x04000240 : addr - 0x04000241] = value;

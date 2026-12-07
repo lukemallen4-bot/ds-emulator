@@ -81,6 +81,30 @@ void test_memory_map() {
     CHECK((d.read7<uint16_t>(0x04000136) & 1) == 0);    // X is only readable by the ARM7
     CHECK((d.read7<uint16_t>(0x04000136) & 2) == 2);
 
+    // Maths unit: the hardware divider and square root.
+    d.write9<uint16_t>(0x04000280, 0);                   // 32 / 32 bit
+    d.write9<uint32_t>(0x04000290, uint32_t(-100));
+    d.write9<uint32_t>(0x04000298, 7);
+    CHECK(int32_t(d.read9<uint32_t>(0x040002A0)) == -14);  // C-style: rounds towards 0
+    CHECK(int32_t(d.read9<uint32_t>(0x040002A8)) == -2);
+    d.write9<uint16_t>(0x04000280, 1);                   // 64 / 32 bit
+    d.write9<uint32_t>(0x04000290, 0); d.write9<uint32_t>(0x04000294, 1);   // 2^32
+    d.write9<uint32_t>(0x04000298, 3); d.write9<uint32_t>(0x0400029C, 0);
+    CHECK(d.read9<uint32_t>(0x040002A0) == 0x55555555 && d.read9<uint32_t>(0x040002A4) == 0);
+    CHECK(d.read9<uint32_t>(0x040002A8) == 1);
+    d.write9<uint32_t>(0x04000298, 0);                   // divide by zero
+    CHECK((d.read9<uint16_t>(0x04000280) & 0x4000) != 0);
+    CHECK(d.read9<uint32_t>(0x040002A8) == 0 && d.read9<uint32_t>(0x040002AC) == 1);  // remainder = numerator
+    d.write9<uint16_t>(0x040002B0, 0);                   // 32-bit square root
+    d.write9<uint32_t>(0x040002B8, 1000000);
+    CHECK(d.read9<uint32_t>(0x040002B4) == 1000);
+    d.write9<uint32_t>(0x040002B8, 99);
+    CHECK(d.read9<uint32_t>(0x040002B4) == 9);           // rounds down
+    d.write9<uint16_t>(0x040002B0, 1);                   // 64-bit
+    d.write9<uint32_t>(0x040002B8, 0xFFFFFFFF); d.write9<uint32_t>(0x040002BC, 0xFFFFFFFF);
+    CHECK(d.read9<uint32_t>(0x040002B4) == 0xFFFFFFFF);
+    CHECK(d.debug_report().find("ARM9: PC=") != std::string::npos);
+
     // Registers keep what's written; 32-bit writes split into bytes.
     d.write9<uint32_t>(0x04000000, 0x00020000);
     CHECK(d.read9<uint32_t>(0x04000000) == 0x00020000);
