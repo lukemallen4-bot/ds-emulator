@@ -9,7 +9,7 @@ Warm-up project: [chip8](https://github.com/lukemallen4-bot/chip8).
 - [ ] Step 2 – Executing instructions
   - [x] 2a – execution loop, ALU + barrel shifter, MRS/MSR, branches, SWI/undefined
   - [x] 2b – loads/stores, multiplies, swap, ARM9 DSP extras, CP15
-  - [ ] 2c – Thumb (16-bit) instructions
+  - [x] 2c – Thumb (16-bit) instructions + ARM/Thumb interworking
   - [ ] 2d – verify against test ROMs
 - [ ] Step 3 – DS memory map, both CPUs (ARM9 + ARM7), BIOS, boot
 - [ ] Step 4 – 2D graphics engines, input, touchscreen
@@ -43,6 +43,15 @@ cmake --build build
 ```
 .\build\arm_tests.exe          # or: ctest --test-dir build
 ```
+
+## Checking the CPU against another emulator (optional)
+`tools/fuzz/diff.py` runs random instructions on our CPU and on Unicorn's
+ARM946 model (QEMU-based) and compares every register and flag:
+```
+pip install unicorn
+python tools/fuzz/diff.py build/cpu_fuzz_harness.exe 20000
+```
+`tools/testgen/` has the scripts that assembled the test programs (needs LLVM).
 
 ## Controls (Step 0)
 L = toggle stacked / side-by-side · F11 = fullscreen · C = clear · Esc = quit

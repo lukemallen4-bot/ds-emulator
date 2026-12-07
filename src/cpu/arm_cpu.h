@@ -117,6 +117,10 @@ private:
     uint32_t load16(uint32_t addr);
     uint32_t load16_signed(uint32_t addr);
     void load_pc(uint32_t value);  // LDR/LDM into PC (ARM9 can switch to Thumb)
+    // thumb_exec.cpp
+    bool execute_thumb(uint16_t op);
+    uint32_t thumb_add(uint32_t a, uint32_t b, uint32_t carry_in);
+    uint32_t thumb_sub(uint32_t a, uint32_t b, uint32_t carry_in);
     // arm_exec_multiply.cpp
     void exec_multiply(uint32_t op);
     void exec_multiply_long(uint32_t op);

@@ -15,25 +15,32 @@ using namespace alu;
 
 bool ArmCpu::step() {
     if (cp15.halted) return true;  // asleep until an interrupt (Step 5)
-    if (thumb()) return false;     // Thumb execution arrives in Step 2c
-
-    pc_ = r[15];
-    uint32_t op = bus->read32(pc_ & ~3u);
-    last_opcode = op;
 
     // The real ARM fetches 2 instructions ahead of the one it's executing
     // (a 3-stage pipeline), so any instruction that reads r15 sees its own
-    // address + 8. Games depend on this, so we copy it exactly.
-    r[15] = pc_ + 8;
+    // address + 8 in ARM state, + 4 in Thumb state. Games depend on this.
+    pc_ = r[15];
     branched_ = false;
+    bool ok;
 
-    uint32_t cond = op >> 28;
-    bool run = (cond == 0xF) ? (arch_ == ArmArch::ARMv5TE)  // ARM9: special ops
-                             : condition_passed(cond);       // ARM7: 1111 = never
-    bool ok = run ? execute_arm(op) : true;
+    if (thumb()) {
+        uint16_t op = bus->read16(pc_ & ~1u);
+        last_opcode = op;
+        r[15] = pc_ + 4;
+        ok = execute_thumb(op);
+        if (ok && !branched_) r[15] = pc_ + 2;
+    } else {
+        uint32_t op = bus->read32(pc_ & ~3u);
+        last_opcode = op;
+        r[15] = pc_ + 8;
+        uint32_t cond = op >> 28;
+        bool run = (cond == 0xF) ? (arch_ == ArmArch::ARMv5TE)  // ARM9: special ops
+                                 : condition_passed(cond);       // ARM7: 1111 = never
+        ok = run ? execute_arm(op) : true;
+        if (ok && !branched_) r[15] = pc_ + 4;
+    }
 
-    if (!ok) r[15] = pc_;                 // stop on the unknown instruction
-    else if (!branched_) r[15] = pc_ + 4; // normal case: next instruction
+    if (!ok) r[15] = pc_;  // stop on the unknown instruction
     return ok;
 }
 

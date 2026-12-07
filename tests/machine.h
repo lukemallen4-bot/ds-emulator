@@ -20,7 +20,8 @@ struct FlatBus : Bus {
     void write32(uint32_t a, uint32_t v) override { write16(a, uint16_t(v)); write16(a + 2, uint16_t(v >> 16)); }
 };
 
-using Program = std::vector<uint32_t>;
+using Program = std::vector<uint32_t>;       // ARM code, 32-bit words
+using ThumbProgram = std::vector<uint16_t>;  // Thumb (or mixed) code, 16-bit halfwords
 constexpr uint32_t BASE = 0x1000;  // programs load here; exception vectors are at 0x00
 
 // A CPU + RAM with a program loaded, ready to run.
@@ -35,6 +36,14 @@ struct Machine {
         cpu.reset(0);
         cpu.r[15] = BASE;
         end = BASE + uint32_t(p.size()) * 4;
+    }
+    explicit Machine(const ThumbProgram& p, ArmArch arch = ArmArch::ARMv5TE) : cpu(arch) {
+        for (size_t i = 0; i < p.size(); i++) bus.write16(BASE + uint32_t(i) * 2, p[i]);
+        cpu.bus = &bus;
+        cpu.reset(0);
+        cpu.set_flag(psr::T, true);  // start in Thumb state
+        cpu.r[15] = BASE;
+        end = BASE + uint32_t(p.size()) * 2;
     }
     // Run until the PC falls off the end of the program. False = got stuck.
     bool run(int max_steps = 1000) {

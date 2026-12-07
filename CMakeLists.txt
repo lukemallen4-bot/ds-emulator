@@ -26,6 +26,8 @@ add_library(ds_core STATIC
   src/cpu/arm_exec_memory.cpp
   src/cpu/arm_exec_multiply.cpp
   src/cpu/cp15.cpp
+  src/cpu/thumb_decode.cpp
+  src/cpu/thumb_exec.cpp
 )
 target_include_directories(ds_core PUBLIC src)
 
@@ -40,11 +42,16 @@ add_executable(arm_tests
   tests/test_arm_cpu.cpp
   tests/test_arm_exec.cpp
   tests/test_arm_memory.cpp
+  tests/test_thumb.cpp
 )
 target_link_libraries(arm_tests PRIVATE ds_core)
 add_test(NAME arm_tests COMMAND arm_tests)
 
-foreach(t ds_core ds_emulator arm_tests)
+# Differential fuzzing against Unicorn: see tools/fuzz/diff.py
+add_executable(cpu_fuzz_harness tools/fuzz/harness.cpp)
+target_link_libraries(cpu_fuzz_harness PRIVATE ds_core)
+
+foreach(t ds_core ds_emulator arm_tests cpu_fuzz_harness)
   if(MSVC)
     target_compile_options(${t} PRIVATE /W4)
   else()

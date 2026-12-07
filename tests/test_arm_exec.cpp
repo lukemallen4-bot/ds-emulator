@@ -180,8 +180,7 @@ void test_branches() {
       CHECK(m.cpu.r[1] == 1); CHECK(m.cpu.r[2] == 2); CHECK(m.cpu.r[14] == BASE + 4); }
     { Machine m(bx_thumb);                        // BX to an odd address = Thumb
       CHECK(m.run());
-      CHECK(m.cpu.thumb()); CHECK(m.cpu.r[15] == BASE + 8);
-      CHECK(!m.cpu.step()); }                     // stops: Thumb isn't emulated yet
+      CHECK(m.cpu.thumb()); CHECK(m.cpu.r[15] == BASE + 8); }
     { Machine m(blx_imm);                         // ARM9: BLX label -> Thumb
       CHECK(m.run()); CHECK(m.cpu.thumb());
       CHECK(m.cpu.r[15] == BASE + 8); CHECK(m.cpu.r[14] == BASE + 4); }
