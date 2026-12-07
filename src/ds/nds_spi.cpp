@@ -61,6 +61,9 @@ void Nds::spi_data_written(uint8_t v) {
 }
 
 void Nds::spi_release() {
+    // A finished write or erase uses up the firmware's write enable.
+    if (fw_.selected && (fw_.cmd == 0x0A || fw_.cmd == 0x02 || fw_.cmd == 0xDB || fw_.cmd == 0xD8))
+        fw_write_enable_ = false;
     pm_.selected = fw_.selected = false;
     tsc_pos_ = 0;
 }
@@ -76,18 +79,48 @@ uint8_t Nds::power_transfer(uint8_t v) {
     return 0;
 }
 
-// Firmware flash: we only need reading (command 03 + 3 address bytes, then
-// data for as long as the chip stays selected) and the status register.
+// Firmware flash (an ST M45PE20-style chip, 256 KB). Same commands as the
+// cartridge flash: 03 read, 0B fast read, 05 status, 06/04 write enable
+// on/off, 0A page write, 02 page program, DB page erase, D8 sector erase,
+// 9F ID. Games do write to it (Pokemon Platinum does at boot): first 06,
+// then they read the status and wait for the "write enabled" bit.
+// Writes only change our in-memory copy; nothing is saved to disk.
 uint8_t Nds::firmware_transfer(uint8_t v) {
-    if (!fw_.selected) { fw_.selected = true; fw_.cmd = v; fw_.count = 0; fw_.addr = 0; return 0xFF; }
+    if (!fw_.selected) {
+        fw_.selected = true; fw_.cmd = v; fw_.count = 0; fw_.addr = 0;
+        if (v == 0x06) fw_write_enable_ = true;
+        if (v == 0x04) fw_write_enable_ = false;
+        return 0xFF;
+    }
     fw_.count++;
-    switch (fw_.cmd) {
-    case 0x03:  // read
-        if (fw_.count <= 3) { fw_.addr = (fw_.addr << 8) | v; return 0xFF; }
+    const uint8_t cmd = fw_.cmd;
+    const bool addressed = cmd == 0x03 || cmd == 0x0B || cmd == 0x0A || cmd == 0x02 || cmd == 0xDB || cmd == 0xD8;
+    if (addressed && fw_.count <= 3) {
+        fw_.addr = (fw_.addr << 8) | v;
+        if (fw_.count == 3) {
+            fw_.page_pos = 0;
+            if ((cmd == 0xDB || cmd == 0xD8) && fw_write_enable_) {   // erase: back to 0xFF
+                const uint32_t len = cmd == 0xDB ? 256u : 0x10000u;
+                std::fill_n(firmware_.begin() + std::ptrdiff_t(fw_.addr & (FIRMWARE_SIZE - 1) & ~(len - 1)), len, uint8_t(0xFF));
+            }
+        }
+        return 0xFF;
+    }
+    switch (cmd) {
+    case 0x0B:                                   // fast read: one dummy byte first
+        if (fw_.count == 4) return 0xFF;
+        [[fallthrough]];
+    case 0x03:
         return firmware_[fw_.addr++ & (FIRMWARE_SIZE - 1)];
-    case 0x05: return 0x00;   // status: not busy, not write-enabled
+    case 0x05: return fw_write_enable_ ? 0x02 : 0x00;   // status: bit 1 = write enabled, never busy
     case 0x9F: { static constexpr uint8_t ID[3] = { 0x20, 0x40, 0x12 }; return fw_.count <= 3 ? ID[fw_.count - 1] : 0xFF; }
-    default: return 0xFF;     // writes to the firmware: ignored
+    case 0x0A: case 0x02: {                      // page write / program (wraps inside 256 bytes)
+        if (!fw_write_enable_) return 0xFF;
+        const uint32_t at = ((fw_.addr & ~0xFFu) | ((fw_.addr + fw_.page_pos++) & 0xFFu)) & (FIRMWARE_SIZE - 1);
+        firmware_[at] = cmd == 0x02 ? uint8_t(firmware_[at] & v) : v;
+        return 0xFF;
+    }
+    default: return 0xFF;
     }
 }
 

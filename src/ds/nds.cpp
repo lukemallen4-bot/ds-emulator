@@ -62,8 +62,8 @@ std::string Nds::load_rom(const std::vector<uint8_t>& rom) {
     rebuild_vram_map();
     for (CpuHw& h : hw_) h = CpuHw{};
     romctrl_ = 0; auxspicnt_ = 0; cart_cmd_.fill(0); cart_data_.clear(); cart_pos_ = 0;
-    math_ = MathUnit{}; io_trace_pos_.fill(0); pc_sample_pos_ = 0;
-    spicnt_ = 0; spidata_ = 0; pm_ = fw_ = SpiChip{}; tsc_pos_ = 0; tsc_result_ = 0;
+    math_ = MathUnit{}; io_trace_pos_.fill(0); fifo_trace_pos_.fill(0); pc_sample_pos_ = 0;
+    spicnt_ = 0; spidata_ = 0; pm_ = fw_ = SpiChip{}; fw_write_enable_ = false; tsc_pos_ = 0; tsc_result_ = 0;
     pm_regs_.fill(0);
     pm_regs_[0] = 0x0D;                      // power control: sound on, both backlights on
     touch_down_ = false; auxspidata_ = 0; save_guessed_ = false;

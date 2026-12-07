@@ -62,6 +62,20 @@ std::string Nds::debug_report() {
         for (size_t i = 0; i < hot.size() && i < 8; i++) add(" %08X x%d", hot[i].second, hot[i].first);
         out += "\n";
 
+        // Last IPC FIFO words this CPU sent. NitroSDK games use bits 0-4 as a
+        // "tag" (who the message is for), bit 5 = error, bits 6-31 = data.
+        static const char* TAGS[] = { "EX", "USER0", "USER1", "SYSTEM", "NVRAM", "RTC", "TOUCH", "SOUND",
+                                      "PM", "MIC", "WM", "FS", "OS", "CTRDG", "CARD" };
+        add("    last FIFO words sent:");
+        const uint32_t fpos = fifo_trace_pos_[size_t(c)];
+        for (uint32_t i = 0; i < 16; i++) {
+            if (fpos < 16 && i < 16 - fpos) continue;
+            const uint32_t w = fifo_trace_[size_t(c)][(fpos + i) & 15];
+            const uint32_t tag = w & 31;
+            add("%s%08X(%s %X)", (i % 4 == 0) ? "\n      " : "  ", w, tag < 15 ? TAGS[tag] : "tag", w >> 6);
+        }
+        out += "\n";
+
         // Last I/O reads, oldest first.
         add("    last I/O reads:");
         const uint32_t pos = io_trace_pos_[size_t(c)];

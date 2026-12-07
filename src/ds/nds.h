@@ -207,6 +207,8 @@ private:
         io_trace_[size_t(c)][io_trace_pos_[size_t(c)]++ & 31] = { addr, value };
     }
     std::string secure_area_note_;
+    std::array<std::array<uint32_t, 16>, 2> fifo_trace_{};   // last words each CPU sent
+    std::array<uint32_t, 2> fifo_trace_pos_{};
 
     // Interrupts
     void raise_irq(int c, int bit);
@@ -278,8 +280,9 @@ private:
     // --- SPI (nds_spi.cpp) ---
     uint16_t spicnt_ = 0;
     uint8_t spidata_ = 0;
-    struct SpiChip { bool selected = false; uint8_t cmd = 0; uint32_t count = 0, addr = 0; };
+    struct SpiChip { bool selected = false; uint8_t cmd = 0; uint32_t count = 0, addr = 0, page_pos = 0; };
     SpiChip pm_, fw_;                       // power management, firmware
+    bool fw_write_enable_ = false;
     std::array<uint8_t, 8> pm_regs_{};
     std::vector<uint8_t> firmware_;
     int tsc_pos_ = 0;                       // touchscreen: which answer byte is next

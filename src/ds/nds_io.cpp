@@ -200,6 +200,7 @@ void Nds::fifo_send(int c, uint32_t value) {
     CpuHw& me = hw_[size_t(c)];
     CpuHw& other = hw_[size_t(1 - c)];
     if (!(me.fifocnt & 0x8000)) return;           // FIFOs switched off
+    fifo_trace_[size_t(c)][fifo_trace_pos_[size_t(c)]++ & 15] = value;   // for debug_report
     if (other.fifo_in.size() >= 16) { me.fifo_error = true; return; }
     other.fifo_in.push_back(value);
     if (other.fifo_in.size() == 1 && (other.fifocnt & 0x0400)) raise_irq(1 - c, IrqIpcRecvNotEmpty);
@@ -432,6 +433,7 @@ uint8_t Nds::io_read(int c, uint32_t addr) {
     case 0x04000210: case 0x04000211: case 0x04000212: case 0x04000213: return byte32(h.ie, addr);
     case 0x04000214: case 0x04000215: case 0x04000216: case 0x04000217: return byte32(h.iflags, addr);
     case 0x04000300: return postflg_[c];
+    case 0x04000301: case 0x04000302: case 0x04000303: return 0;   // (ARM7: HALTCNT reads 0)
     }
 
     if (c == 0) {

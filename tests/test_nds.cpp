@@ -449,6 +449,33 @@ void test_synctest_rom() {
     CHECK(d.read9<uint32_t>(0x02300404) < 3);              // without restarting over and over
     CHECK(d.stop_reason.empty());
 }
+
+// The firmware chip on the ARM7's SPI bus, driven directly: games write to
+// it (Pokemon Platinum waits at boot for the "write enabled" status bit).
+void test_firmware_writes() {
+    std::printf("[firmware flash: writes]\n");
+    std::vector<uint8_t> rom = read_file(DS_SOURCE_DIR "/tools/homebrew/fxtest.nds");
+    CHECK(!rom.empty());
+    if (rom.empty()) return;
+    auto nds = std::make_unique<Nds>();
+    Nds& d = *nds;
+    CHECK(d.load_rom(rom) == "");   // (builds the firmware image)
+    auto spi = [&](uint8_t v, bool last = false) {   // device 1 = firmware
+        d.write7<uint16_t>(0x040001C0, uint16_t(0x8100 | (last ? 0 : 0x0800)));
+        d.write7<uint8_t>(0x040001C2, v);
+        return d.read7<uint8_t>(0x040001C2);
+    };
+    spi(0x05); CHECK(spi(0, true) == 0x00);          // status: not write-enabled
+    spi(0x06, true);                                 // write enable
+    spi(0x05); CHECK(spi(0, true) == 0x02);          // now it is
+    spi(0x0A); spi(0x03); spi(0xFF); spi(0x00); spi(0x12); spi(0x34, true);  // page write at 0x3FF00
+    spi(0x05); CHECK(spi(0, true) == 0x00);          // used up
+    spi(0x03); spi(0x03); spi(0xFF); spi(0x00); CHECK(spi(0) == 0x12); CHECK(spi(0, true) == 0x34);
+    spi(0x0B); spi(0x03); spi(0xFF); spi(0x00); spi(0); CHECK(spi(0, true) == 0x12);   // fast read
+    spi(0x0A); spi(0x03); spi(0xFF); spi(0x00); spi(0x99, true);   // no write enable: ignored
+    spi(0x03); spi(0x03); spi(0xFF); spi(0x00); CHECK(spi(0, true) == 0x12);
+    CHECK(d.read9<uint16_t>(0x04000300) == 1);       // POSTFLG (and its neighbour byte reads 0)
+}
 }  // namespace
 
 void run_nds_tests() {
@@ -459,4 +486,5 @@ void run_nds_tests() {
     test_fxtest_rom();
     test_save_chip();
     test_synctest_rom();
+    test_firmware_writes();
 }
