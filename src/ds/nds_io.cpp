@@ -31,8 +31,6 @@ const char* cpu_name(int c) { return c == 0 ? "ARM9" : "ARM7"; }
 // log shows the more surprising things.
 bool quiet_register(int c, uint32_t a) {
     if (c == 0) {
-        if (a >= 0x04000008 && a < 0x04000070) return true;   // 2D engine A
-        if (a >= 0x04001008 && a < 0x04001070) return true;   // 2D engine B
         if (a >= 0x04000320 && a < 0x040006A4) return true;   // 3D engine
         if (a >= 0x040000E0 && a < 0x040000F0) return true;   // DMA fill values
         if (a >= 0x04000280 && a < 0x040002C0) return true;   // divider / square root unit
@@ -360,9 +358,10 @@ uint8_t Nds::io_read(int c, uint32_t addr) {
     }
 
     if (c == 0) {
+        // 2D engine registers (DISPSTAT/VCOUNT at 0x04-0x07 aren't part of them)
+        if (addr < 0x04000070 && (addr < 0x04000004 || addr >= 0x04000008)) return eng_[0].regs[addr & 0x7F];
+        if (addr >= 0x04001000 && addr < 0x04001070) return eng_[1].regs[addr & 0x7F];
         switch (addr) {
-        case 0x04000000: case 0x04000001: case 0x04000002: case 0x04000003: return byte32(dispcnt_a_, addr);
-        case 0x04001000: case 0x04001001: case 0x04001002: case 0x04001003: return byte32(dispcnt_b_, addr);
         case 0x04000247: return wramcnt_;
         case 0x04000304: case 0x04000305: return byte16(powcnt1_, addr);
         }
@@ -458,11 +457,16 @@ void Nds::io_write(int c, uint32_t addr, uint8_t value) {
     if (addr >= 0x040001A8 && addr < 0x040001B0) { cart_cmd_[addr - 0x040001A8] = value; return; }
 
     if (c == 0) {
-        if (addr >= 0x04000000 && addr < 0x04000004) { set_byte32(dispcnt_a_, addr, value); return; }
-        if (addr >= 0x04001000 && addr < 0x04001004) { set_byte32(dispcnt_b_, addr, value); return; }
+        if (addr < 0x04000070 && (addr < 0x04000004 || addr >= 0x04000008)) {
+            eng_[0].regs[addr & 0x7F] = value; engine_reg_written(0, addr & 0x7F); return;
+        }
+        if (addr >= 0x04001000 && addr < 0x04001070) {
+            eng_[1].regs[addr & 0x7F] = value; engine_reg_written(1, addr & 0x7F); return;
+        }
         if (addr == 0x04000247) { wramcnt_ = value & 3; return; }
         if (addr >= 0x04000240 && addr <= 0x04000249) {
             vramcnt_[addr <= 0x04000246 ? addr - 0x04000240 : addr - 0x04000241] = value;
+            rebuild_vram_map();
             return;
         }
         if (addr == 0x04000304 || addr == 0x04000305) { set_byte16(powcnt1_, addr, value); powcnt1_ &= 0x820F; return; }

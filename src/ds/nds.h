@@ -131,7 +131,6 @@ private:
     void unhandled(int c, const char* what, uint32_t addr);
 
     // Display
-    uint32_t dispcnt_a_ = 0, dispcnt_b_ = 0;
     uint16_t vcount_ = 0;
     bool hblank_ = false;
     uint16_t powcnt1_ = 0, powcnt2_ = 0;
@@ -191,6 +190,37 @@ private:
     uint32_t cart_read_word();
     int cart_owner() const { return (exmemcnt_ & 0x800) ? 1 : 0; }
 
+    // --- 2D graphics (nds_gfx.cpp) ---
+    // Two engines: A (index 0, the main one) and B (index 1). Their
+    // registers are kept as raw bytes (0x04000000 / 0x04001000 + 0..0x6F)
+    // and decoded while drawing each scanline.
+    struct Engine {
+        std::array<uint8_t, 0x70> regs{};
+        std::array<int32_t, 2> ref_x{}, ref_y{};  // BG2/BG3 affine position, moves down the screen
+        uint16_t r16(uint32_t off) const { return uint16_t(regs[off] | (regs[off + 1] << 8)); }
+        uint32_t r32(uint32_t off) const { return r16(off) | (uint32_t(r16(off + 2)) << 16); }
+        uint32_t dispcnt() const { return r32(0); }
+    };
+    std::array<Engine, 2> eng_;
+    void engine_reg_written(int e, uint32_t off);
+    void reload_affine_refs(int e, int which);
+
+    // VRAM as the graphics engines see it: 16 KB pages, each pointing at the
+    // bank(s) mapped there by VRAMCNT. (Banks can overlap; then they're OR'd.)
+    enum VramRegion { VramBgA, VramBgB, VramObjA, VramObjB, VramArm7, VramRegionCount };
+    struct VramPage { std::array<uint8_t*, 3> banks{}; uint8_t count = 0; };
+    std::array<std::vector<VramPage>, VramRegionCount> vram_map_;
+    std::array<std::array<uint8_t*, 4>, 2> bg_extpal_{};   // [engine][slot]: 8 KB each
+    std::array<uint8_t*, 2> obj_extpal_{};                 // [engine]: 8 KB
+    void rebuild_vram_map();
+    uint8_t vram_byte(VramRegion r, uint32_t offset) const;
+    uint16_t vram_half(VramRegion r, uint32_t offset) const { return uint16_t(vram_byte(r, offset) | (vram_byte(r, offset + 1) << 8)); }
+
+    void render_line(int e, int line);
+    void render_text_bg(int e, int bg, int line, uint16_t* out);
+    void render_affine_bg(int e, int bg, bool extended, uint16_t* out);
+    void render_sprites(int e, int line, uint16_t* color, uint8_t* prio);
+
     // --- BIOS calls (hle_bios.cpp) ---
     bool hle_swi(int c, uint32_t number);
     void bios_intr_wait(int c, bool discard_old, uint32_t mask);
@@ -207,8 +237,7 @@ private:
     bool stopped9_ = false, stopped7_ = false;
     void run_cpu(ArmCpu& cpu, bool& stopped, const char* name, int steps);
     void start_line(int line);
-    void render_screens();
-    void render_engine_a(Framebuffer& out);
+    Framebuffer& screen_of(int e) { return ((powcnt1_ & 0x8000) != 0) == (e == 0) ? top_ : bottom_; }
 
     Framebuffer top_{}, bottom_{};
 };

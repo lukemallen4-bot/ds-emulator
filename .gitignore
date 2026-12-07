@@ -11,3 +11,4 @@ bios/
 *.zip
 *.7z
 *.rar
+!tools/homebrew/gfxtest.nds

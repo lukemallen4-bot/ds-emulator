@@ -12,13 +12,6 @@ namespace {
 template <typename T> T load(const uint8_t* p) { T v; std::memcpy(&v, p, sizeof(T)); return v; }
 template <typename T> void store(uint8_t* p, T v) { std::memcpy(p, &v, sizeof(T)); }
 
-// DS colours are 15-bit: 5 bits each of red, green, blue ("BGR555").
-uint32_t bgr555_to_argb(uint16_t c) {
-    uint32_t r = c & 0x1F, g = (c >> 5) & 0x1F, b = (c >> 10) & 0x1F;
-    r = (r << 3) | (r >> 2); g = (g << 3) | (g >> 2); b = (b << 3) | (b >> 2);
-    return 0xFF000000u | (r << 16) | (g << 8) | b;
-}
-
 // VRAM banks A-I: size, and where each appears in the ARM9's "LCDC" area
 // (0x06800000), the plain mapping where the CPU can read/write every bank.
 constexpr std::array<uint32_t, 9> VRAM_SIZE = {
@@ -33,6 +26,7 @@ Nds::Nds()
       itcm_(32 * 1024), dtcm_(16 * 1024), palette_(2 * 1024), oam_(2 * 1024),
       bios9_(4 * 1024), bios7_(16 * 1024) {
     for (size_t i = 0; i < vram_.size(); i++) vram_[i].assign(VRAM_SIZE[i], 0);
+    rebuild_vram_map();
     arm9.bus = &bus9_;
     arm7.bus = &bus7_;
 }
@@ -61,8 +55,10 @@ std::string Nds::load_rom(const std::vector<uint8_t>& rom) {
     for (auto* mem : { &main_ram_, &shared_wram_, &arm7_wram_, &itcm_, &dtcm_, &palette_, &oam_ })
         std::fill(mem->begin(), mem->end(), 0);
     for (auto& bank : vram_) std::fill(bank.begin(), bank.end(), 0);
-    dispcnt_a_ = dispcnt_b_ = 0; vcount_ = 0; hblank_ = false;
+    for (Engine& g : eng_) g = Engine{};
+    vcount_ = 0; hblank_ = false;
     vramcnt_.fill(0); keys_ = 0;
+    rebuild_vram_map();
     for (CpuHw& h : hw_) h = CpuHw{};
     romctrl_ = 0; auxspicnt_ = 0; cart_cmd_.fill(0); cart_data_.clear(); cart_pos_ = 0;
     logged_.clear(); log_budget_ = 60;
@@ -159,6 +155,7 @@ void Nds::run_frame() {
         // the timers) stay roughly in step with each other.
         for (int slice = 0; slice < SLICES_PER_LINE; slice++) {
             if (slice == HBLANK_SLICE) {  // HBlank: the end-of-line pause
+                if (line < SCREEN_H) { render_line(0, line); render_line(1, line); }
                 hblank_ = true;
                 for (int c = 0; c < 2; c++)
                     if (hw_[c].dispstat & 0x10) raise_irq(c, IrqHBlank);
@@ -185,8 +182,9 @@ void Nds::start_line(int line) {
         uint16_t target = uint16_t((ds >> 8) | ((ds & 0x80) << 1));
         if ((ds & 0x20) && line == target) raise_irq(c, IrqVCount);
     }
+    if (line == 0)  // new frame: affine backgrounds restart from their set position
+        for (int e = 0; e < 2; e++) { reload_affine_refs(e, 0); reload_affine_refs(e, 1); }
     if (line == SCREEN_H) {  // VBlank starts: the picture is finished
-        render_screens();
         for (int c = 0; c < 2; c++) {
             if (hw_[c].dispstat & 0x08) raise_irq(c, IrqVBlank);
             trigger_dma(c, DmaTiming::VBlank);
@@ -211,36 +209,6 @@ void Nds::run_cpu(ArmCpu& cpu, bool& stopped, const char* name, int steps) {
     std::fprintf(stderr, "[%s] %s\n", name, msg);
     if (stop_reason.empty()) stop_reason = msg;
     stopped = true;
-}
-
-// ===========================================================================
-// Display (Step 3a: only "VRAM display" mode - a plain 256x192 bitmap)
-// ===========================================================================
-void Nds::render_screens() {
-    Framebuffer& a = (powcnt1_ & 0x8000) ? top_ : bottom_;  // POWCNT1 bit 15: A on top
-    Framebuffer& b = (powcnt1_ & 0x8000) ? bottom_ : top_;
-    render_engine_a(a);
-    // Engine B (backgrounds/sprites only) arrives in Step 4.
-    b.fill(((dispcnt_b_ >> 16) & 1) ? 0xFF000000u : 0xFFFFFFFFu);
-}
-
-void Nds::render_engine_a(Framebuffer& out) {
-    switch ((dispcnt_a_ >> 16) & 3) {
-    case 0:  // display off: the LCD shows white
-        out.fill(0xFFFFFFFFu);
-        break;
-    case 2: {  // VRAM display: show bank A/B/C/D directly as a bitmap
-        uint32_t bank = (dispcnt_a_ >> 18) & 3;
-        if ((vramcnt_[bank] & 0x87) != 0x80) { out.fill(0xFF000000u); break; }  // not in LCDC mode
-        const uint8_t* src = vram_[bank].data();
-        for (int i = 0; i < SCREEN_W * SCREEN_H; i++)
-            out[i] = bgr555_to_argb(load<uint16_t>(src + i * 2));
-        break;
-    }
-    default:  // 1 = backgrounds/sprites (Step 4), 3 = main RAM FIFO (later)
-        out.fill(0xFF000000u);
-        break;
-    }
 }
 
 // ===========================================================================
@@ -320,9 +288,11 @@ uint8_t* Nds::shared_wram7(uint32_t addr) {
     }
 }
 
-// VRAM. Each bank can be "mapped" to different jobs by VRAMCNT. Step 3a
-// handles the LCDC mapping (MST = 0): the bank appears at a fixed spot in
-// 0x06800000 for the CPU to fill. Background/sprite mappings: Step 4.
+// VRAM. VRAMCNT "maps" each bank to a job (see rebuild_vram_map in
+// nds_gfx.cpp). The CPU sees each job's area at its own address:
+//   0x06000000 engine A backgrounds   0x06400000 engine A sprites
+//   0x06200000 engine B backgrounds   0x06600000 engine B sprites
+//   0x06800000 "LCDC": every bank at a fixed spot, for plain CPU access
 uint8_t* Nds::vram9(uint32_t addr) {
     if ((addr & 0xFF800000u) == 0x06800000u) {
         uint32_t offset = addr & 0xFFFFF;
@@ -331,8 +301,10 @@ uint8_t* Nds::vram9(uint32_t addr) {
                 return &vram_[i][offset - VRAM_LCDC_OFFSET[i]];
         return nullptr;
     }
-    unhandled(0, "VRAM area (Step 4)", addr & 0xFFF00000u);
-    return nullptr;
+    static constexpr VramRegion REGION[4] = { VramBgA, VramBgB, VramObjA, VramObjB };
+    const auto& pages = vram_map_[REGION[(addr >> 21) & 3]];
+    const VramPage& page = pages[(addr >> 14) & (pages.size() - 1)];
+    return page.count ? page.banks[0] + (addr & 0x3FFF) : nullptr;  // (CPU uses the first bank if several overlap)
 }
 
 // ===========================================================================
@@ -357,7 +329,10 @@ template <typename T> T Nds::read7(uint32_t addr) {
         for (uint32_t i = 0; i < sizeof(T); i++) bytes |= uint32_t(io_read(1, addr + i)) << (8 * i);
         return T(bytes);
     }
-    case 0x06: unhandled(1, "VRAM (Step 4)", addr & 0xFFF00000u); return 0;
+    case 0x06: {  // banks C/D, when VRAMCNT gives them to the ARM7
+        const VramPage& page = vram_map_[VramArm7][(addr >> 14) & (vram_map_[VramArm7].size() - 1)];
+        return page.count ? load<T>(page.banks[0] + (addr & 0x3FFF)) : T(0);
+    }
     case 0x08: case 0x09: case 0x0A: return T(~T(0));
     default: return 0;
     }
@@ -376,7 +351,11 @@ template <typename T> void Nds::write7(uint32_t addr, T value) {
         if (io_write_special<T>(1, addr, value)) return;
         for (uint32_t i = 0; i < sizeof(T); i++) io_write(1, addr + i, uint8_t(uint32_t(value) >> (8 * i)));
         return;
-    case 0x06: unhandled(1, "VRAM (Step 4)", addr & 0xFFF00000u); return;
+    case 0x06: {
+        const VramPage& page = vram_map_[VramArm7][(addr >> 14) & (vram_map_[VramArm7].size() - 1)];
+        if (page.count) store<T>(page.banks[0] + (addr & 0x3FFF), value);
+        return;
+    }
     default: return;
     }
 }

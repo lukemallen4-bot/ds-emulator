@@ -148,10 +148,65 @@ void test_systest_rom() {
     }
 }
 
+// gfxtest.nds draws a fixed scene with both 2D engines (see the comments in
+// tools/homebrew/gfxtest/arm9.c). Each check below says why the pixel must be
+// that colour.
+void test_gfxtest_rom() {
+    std::printf("[gfxtest.nds: 2D engines]\n");
+    std::vector<uint8_t> rom = read_file(DS_SOURCE_DIR "/tools/homebrew/gfxtest.nds");
+    CHECK(!rom.empty());
+    if (rom.empty()) return;
+    auto nds = std::make_unique<Nds>();
+    Nds& d = *nds;
+    CHECK(d.load_rom(rom) == "");
+    for (int i = 0; i < 3; i++) d.run_frame();
+    CHECK(d.read9<uint32_t>(0x02300000) == 0x600DF00Du);
+    d.run_frame();
+    auto top = [&](int x, int y) { return d.top_screen()[size_t(y * SCREEN_W + x)]; };
+    auto bot = [&](int x, int y) { return d.bottom_screen()[size_t(y * SCREEN_W + x)]; };
+    const uint32_t backdrop = rgb(2, 2, 2), red = rgb(31, 0, 0), green = rgb(0, 31, 0);
+    const uint32_t blue = rgb(0, 0, 31), yellow = rgb(31, 31, 0), white = rgb(31, 31, 31);
+
+    CHECK(top(0, 0) == red);        // BG0 tile 1 (priority 1) beats sprite 2 (priority 2)
+    CHECK(top(7, 7) == red);
+    CHECK(top(8, 0) == backdrop);   // nothing there: backdrop colour
+    CHECK(top(21, 9) == green);     // tile 2 flipped left-right: its left half lands on the right
+    CHECK(top(17, 9) == backdrop);  // ...and colour 0 is see-through
+    CHECK(top(7, 23) == blue);      // tile 3 (row 2, col 0) flipped both ways: pixel (0,0) moves to (7,7)
+    CHECK(top(0, 16) == backdrop);
+    CHECK(top(9, 25) == yellow);    // same tile, palette 1
+    CHECK(top(36, 40) == blue);     // BG1 (priority 0), scrolled 4 left: covers x 36-43...
+    CHECK(top(43, 47) == blue);     // ...in front of BG0's red tile at x 40-47
+    CHECK(top(44, 40) == red);      // BG0 shows where BG1 ends
+    CHECK(top(35, 40) == backdrop);
+    CHECK(top(100, 50) == white);   // 16x16 sprite at (100, 50)
+    CHECK(top(115, 65) == white);
+    CHECK(top(116, 50) == backdrop);
+    CHECK(top(207, 100) == rgb(31, 0, 31));  // flipped sprite: its pixel (0,0) is drawn at the right
+    CHECK(top(200, 100) == backdrop);
+    CHECK(top(0, 150) == white);    // sprite at x = -4: only its right half shows
+    CHECK(top(3, 150) == white);
+    CHECK(top(4, 150) == backdrop);
+    CHECK(top(44, 124) == white);   // affine, double size: 8x8 centred in a 16x16 box at (40, 120)
+    CHECK(top(51, 131) == white);
+    CHECK(top(43, 124) == backdrop);
+    CHECK(top(52, 124) == backdrop);
+
+    // Bottom: bitmap zoomed 2x (screen x,y shows bitmap x/2,y/2), then
+    // master brightness halfway to black (each channel v -> v - v*8/16).
+    auto dim = [](uint32_t v) { return v - v * 8 / 16; };
+    CHECK(bot(40, 20) == rgb(dim(20 >> 3), dim(10 >> 3), dim(16)));
+    CHECK(bot(255, 191) == rgb(dim(127 >> 3), dim(95 >> 3), dim(16)));
+    CHECK(bot(20, 20) == rgb(0, 0, dim(10)));   // see-through pixel: backdrop shows
+    CHECK(bot(21, 21) == rgb(0, 0, dim(10)));   // (zoomed: 2x2 screen pixels)
+    CHECK(bot(22, 20) == rgb(dim(11 >> 3), dim(10 >> 3), dim(16)));
+}
+
 }  // namespace
 
 void run_nds_tests() {
     test_memory_map();
     test_hello_rom();
     test_systest_rom();
+    test_gfxtest_rom();
 }

@@ -14,7 +14,9 @@ Warm-up project: [chip8](https://github.com/lukemallen4-bot/chip8).
 - [ ] Step 3 – Turning two CPUs into a DS
   - [x] 3a – memory map, both CPUs running, ROM loading (direct boot), buttons, VRAM display mode
   - [x] 3b – interrupts, timers, DMA, IPC between the CPUs, cartridge reads, BIOS calls in C++ (no BIOS files needed)
-- [ ] Step 4 – 2D graphics engines, input, touchscreen
+- [ ] Step 4 – 2D graphics
+  - [x] 4a – VRAM bank mapping, both 2D engines: tiled/affine/bitmap backgrounds, sprites, extended palettes, master brightness
+  - [ ] 4b – windows, blending, mosaic, bitmap sprites, touchscreen, save chips
 - [ ] Step 5 – Cartridge, saves, timers, DMA, interrupts
 - [ ] Step 6 – 3D engine, sound
 - [ ] Step 7 – Steam Deck packaging
@@ -67,6 +69,8 @@ Our own test programs (source in `tools/homebrew/`, rebuilt with
   A/B/L/R/Start/Select; the bar at the top is driven by the ARM7.
 - `systest.nds` – 17 checks of interrupts, timers, DMA, the IPC mailbox,
   cartridge reads and BIOS calls; a green square per passing test.
+- `gfxtest.nds` – a fixed scene for the 2D engines: tiles, flips, palettes,
+  scrolling, priorities, sprites (top); a zoomed, dimmed bitmap (bottom).
 
 No BIOS files are needed: the BIOS calls are done in C++ (`src/ds/hle_bios.cpp`),
 with a tiny replacement for the BIOS's interrupt code (`tools/hle_bios/stub.s`).
