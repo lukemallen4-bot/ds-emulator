@@ -347,7 +347,7 @@ void test_cp15_and_bkpt() {
     { Machine m(cp15, ARM7);             // the ARM7 has no CP15
       CHECK(m.cpu.step()); CHECK(m.cpu.mode() == Mode::Undefined); }
     { Machine m(cp15_halt);
-      CHECK(m.cpu.step()); CHECK(m.cpu.cp15.halted);
+      CHECK(m.cpu.step()); CHECK(m.cpu.halted);
       CHECK(m.cpu.step()); CHECK(m.cpu.r[15] == BASE + 4); CHECK(m.cpu.r[1] == 0); }  // asleep
 }
 

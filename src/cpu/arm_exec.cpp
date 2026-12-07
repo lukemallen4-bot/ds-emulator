@@ -14,7 +14,16 @@ using namespace alu;
 // ---------------------------------------------------------------------------
 
 bool ArmCpu::step() {
-    if (cp15.halted) return true;  // asleep until an interrupt (Step 5)
+    if (halted) {
+        if (!wake_line) return true;  // still asleep
+        halted = false;
+    }
+    // An interrupt is taken between instructions, if IRQs aren't masked
+    // (CPSR I bit). It returns with "SUBS pc, lr, #4", so LR = next + 4.
+    if (irq_line && !(cpsr_ & psr::I)) {
+        enter_exception(Mode::Irq, 0x18, r[15] + 4);
+        return true;
+    }
 
     // The real ARM fetches 2 instructions ahead of the one it's executing
     // (a 3-stage pipeline), so any instruction that reads r15 sees its own
@@ -107,11 +116,17 @@ void ArmCpu::write_pc(uint32_t addr) {
 // way: remember where we were and what the flags were, switch mode, disable
 // IRQs, and jump to a fixed address (the "vector") where the BIOS takes over.
 void ArmCpu::enter_exception(Mode m, uint32_t vector_offset) {
+    // SWI / undefined / BKPT: return to the instruction after this one.
+    enter_exception(m, vector_offset, pc_ + (thumb() ? 2 : 4));
+}
+
+void ArmCpu::enter_exception(Mode m, uint32_t vector_offset, uint32_t return_addr) {
     uint32_t old_cpsr = cpsr_;
-    uint32_t return_addr = pc_ + (thumb() ? 2 : 4);  // the next instruction
-    exception_count++;
-    last_exception_vector = exception_base_ + vector_offset;
-    last_exception_return = return_addr;
+    if (m == Mode::Undefined || m == Mode::Abort) {
+        fault_count++;
+        last_exception_vector = exception_base_ + vector_offset;
+        last_exception_return = return_addr;
+    }
     set_mode(m);
     set_spsr(old_cpsr);
     r[14] = return_addr;
@@ -275,6 +290,7 @@ void ArmCpu::exec_coprocessor_register(uint32_t op) {
         else r[rd] = value;
     } else {            // MCR: ARM register -> coprocessor
         cp15.write(crn, crm, opc2, rd == 15 ? r[15] + 4 : r[rd]);
+        if (cp15.halted) { cp15.halted = false; halted = true; }  // "wait for interrupt"
         if (crn == 1)   // control bit 13 moves the exception vectors
             exception_base_ = bit(cp15.control, 13) ? 0xFFFF0000u : 0;
     }

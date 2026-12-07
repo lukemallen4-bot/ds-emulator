@@ -29,6 +29,8 @@ add_library(ds_core STATIC
   src/cpu/thumb_decode.cpp
   src/cpu/thumb_exec.cpp
   src/ds/nds.cpp
+  src/ds/nds_io.cpp
+  src/ds/hle_bios.cpp
   src/ds/rom.cpp
 )
 target_include_directories(ds_core PUBLIC src)

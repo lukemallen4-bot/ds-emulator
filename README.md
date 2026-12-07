@@ -13,7 +13,7 @@ Warm-up project: [chip8](https://github.com/lukemallen4-bot/chip8).
   - [ ] 2d – test ROMs (moved into Step 3/4: they need a screen)
 - [ ] Step 3 – Turning two CPUs into a DS
   - [x] 3a – memory map, both CPUs running, ROM loading (direct boot), buttons, VRAM display mode
-  - [ ] 3b – BIOS (dumps or emulated calls), IPC between the CPUs, cartridge reads
+  - [x] 3b – interrupts, timers, DMA, IPC between the CPUs, cartridge reads, BIOS calls in C++ (no BIOS files needed)
 - [ ] Step 4 – 2D graphics engines, input, touchscreen
 - [ ] Step 5 – Cartridge, saves, timers, DMA, interrupts
 - [ ] Step 6 – 3D engine, sound
@@ -61,10 +61,15 @@ python tools/fuzz/diff.py build/cpu_fuzz_harness.exe 20000
 ```
 or start `ds_emulator.exe` and drag a `.nds` file onto the window.
 
-`tools/homebrew/hello.nds` is our own tiny test program (source in
-`tools/homebrew/hello/`, rebuilt with `python tools/homebrew/build.py`, needs LLVM):
-move the square with the D-pad, change its colour with A/B/L/R/Start/Select;
-the bar at the top is driven by the ARM7.
+Our own test programs (source in `tools/homebrew/`, rebuilt with
+`python tools/homebrew/build.py`, needs LLVM):
+- `hello.nds` – move the square with the D-pad, change its colour with
+  A/B/L/R/Start/Select; the bar at the top is driven by the ARM7.
+- `systest.nds` – 17 checks of interrupts, timers, DMA, the IPC mailbox,
+  cartridge reads and BIOS calls; a green square per passing test.
+
+No BIOS files are needed: the BIOS calls are done in C++ (`src/ds/hle_bios.cpp`),
+with a tiny replacement for the BIOS's interrupt code (`tools/hle_bios/stub.s`).
 
 ## Controls
 | DS | Keyboard | Controller (by position) |

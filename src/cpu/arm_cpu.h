@@ -82,11 +82,23 @@ public:
     // Stops early, returning false, like step().
     bool run(int count);
 
-    // Bookkeeping for the most recent exception (SWI, undefined, abort...),
-    // so the system can notice crashes without checking every instruction.
-    uint32_t exception_count = 0;
+    // Interrupt inputs, driven by the system (Nds) from its IE/IF/IME registers.
+    //   irq_line:  an enabled interrupt is waiting (IME on, IE & IF != 0)
+    //   wake_line: IE & IF != 0 - enough to wake a halted CPU, even with IME off
+    bool irq_line = false;
+    bool wake_line = false;
+    bool halted = false;  // sleeping until an interrupt (CP15 halt, HALTCNT, BIOS Halt)
+
+    // Bookkeeping for crashes (undefined instruction, abort), so the system
+    // can notice them without checking every instruction. (IRQs and SWIs
+    // are normal and don't count.)
+    uint32_t fault_count = 0;
     uint32_t last_exception_vector = 0;   // where it jumped
     uint32_t last_exception_return = 0;   // the address it came from (+2/+4)
+
+    // For BIOS calls emulated in C++ (swi_hook): run this SWI again next
+    // time, e.g. "wait for interrupt" re-checks after the CPU wakes up.
+    void repeat_current_instruction() { r[15] = pc_; branched_ = true; }
 
     uint32_t cpsr() const { return cpsr_; }
     void set_cpsr(uint32_t value);  // swaps register banks if the mode changes
@@ -167,6 +179,7 @@ private:
     void exec_saturating(uint32_t op);
     void exec_signed_multiply16(uint32_t op);
     void enter_exception(Mode m, uint32_t vector_offset);
+    void enter_exception(Mode m, uint32_t vector_offset, uint32_t return_addr);
     void write_pc(uint32_t addr);  // jump: aligns the address, ends the step
 
     ArmArch arch_;

@@ -297,6 +297,33 @@ void test_thumb_exceptions() {
     { Machine m(t_bkpt, ARM7); CHECK(m.cpu.step()); CHECK(m.cpu.mode() == Mode::Undefined); }
 }
 
+// Interrupts, tested at the CPU level: interrupt a Thumb loop, return from
+// the handler, and the loop must still give the right answer.
+void test_interrupts() {
+    std::printf("[interrupts]\n");
+    Machine m(t_loop);                              // sums 10+9+...+1 into r1
+    m.bus.write32(0x18, 0xE25EF004);                // IRQ handler: subs pc, lr, #4
+    m.cpu.set_flag(psr::I, false);                  // allow IRQs
+    CHECK(m.cpu.step()); CHECK(m.cpu.step()); CHECK(m.cpu.step());
+    uint32_t next = m.cpu.r[15];                    // where the loop would continue
+    m.cpu.irq_line = true;
+    CHECK(m.cpu.step());                            // IRQ taken between instructions
+    CHECK(m.cpu.mode() == Mode::Irq); CHECK(!m.cpu.thumb()); CHECK(m.cpu.r[15] == 0x18);
+    CHECK(m.cpu.r[14] == next + 4);                 // "next + 4", undone by subs pc, lr, #4
+    CHECK(m.cpu.spsr() & psr::T); CHECK(m.cpu.cpsr() & psr::I);
+    CHECK(m.cpu.step());                            // IRQ still "on", but I is now set: no re-entry
+    m.cpu.irq_line = false;
+    CHECK(m.cpu.thumb()); CHECK(m.cpu.r[15] == next); CHECK(m.cpu.mode() == Mode::Supervisor);
+    CHECK(m.run()); CHECK(m.cpu.r[1] == 55);
+
+    Machine h(t_loop);                              // halted: sleeps until wake_line
+    h.cpu.halted = true;
+    for (int i = 0; i < 5; i++) CHECK(h.cpu.step());
+    CHECK(h.cpu.r[15] == BASE);                     // didn't move
+    h.cpu.wake_line = true;                         // (IRQs masked: it just carries on)
+    CHECK(h.cpu.step()); CHECK(!h.cpu.halted); CHECK(h.cpu.r[15] == BASE + 2);
+}
+
 }  // namespace
 
 void run_thumb_tests() {
@@ -305,4 +332,5 @@ void run_thumb_tests() {
     test_thumb_memory();
     test_thumb_branches();
     test_thumb_exceptions();
+    test_interrupts();
 }

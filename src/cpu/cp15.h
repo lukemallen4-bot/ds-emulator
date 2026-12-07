@@ -15,7 +15,7 @@ struct Cp15 {
     // DS BIOS lives there). Bits 16/18 = DTCM/ITCM enabled.
     // (Change it with write(), not directly, so the cached limits below update.)
     uint32_t control = 0x00002078;
-    bool halted = false;  // set by "wait for interrupt"; Step 5 wakes it up
+    bool halted = false;  // set by "wait for interrupt"; the CPU moves it to ArmCpu::halted
 
     uint32_t read(uint32_t crn, uint32_t crm, uint32_t opc2) const;
     void write(uint32_t crn, uint32_t crm, uint32_t opc2, uint32_t value);

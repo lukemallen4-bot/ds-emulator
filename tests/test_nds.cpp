@@ -121,9 +121,37 @@ void test_hello_rom() {
     CHECK(d.stop_reason.empty());
 }
 
+// systest.nds (tools/homebrew/systest) checks the Step 3b hardware from the
+// inside: interrupts, timers, DMA, IPC, cartridge, BIOS calls. It records a
+// result per test in main RAM; we read them out here.
+void test_systest_rom() {
+    std::printf("[systest.nds: interrupts, timers, DMA, IPC, cartridge, BIOS]\n");
+    std::vector<uint8_t> rom = read_file(DS_SOURCE_DIR "/tools/homebrew/systest.nds");
+    CHECK(!rom.empty());
+    if (rom.empty()) return;
+    auto nds = std::make_unique<Nds>();
+    Nds& d = *nds;
+    CHECK(d.load_rom(rom) == "");
+    for (int frame = 0; frame < 600 && d.read9<uint32_t>(0x02300100 + 31 * 4) != 0xD0D0D0D0u; frame++)
+        d.run_frame();
+    CHECK(d.stop_reason.empty());
+    CHECK(d.read9<uint32_t>(0x02300100 + 31 * 4) == 0xD0D0D0D0u);  // reached the end
+    static const char* NAMES[] = { "VBlank IRQ + VBlankIntrWait", "Halt", "BIOS Div", "BIOS Sqrt",
+        "BIOS CpuSet / CpuFastSet", "BIOS GetCRC16", "BIOS LZ77 unpack", "BIOS run-length unpack",
+        "BIOS Huffman unpack", "timers (overflow IRQ + count-up)", "DMA (copy + fill)", "IPCSYNC",
+        "IPC FIFO (with IRQs)", "cartridge read (polling)", "cartridge read (DMA)", "cartridge chip ID",
+        "ARM7 VBlank IRQ + FIFO replies" };
+    for (uint32_t i = 0; i < sizeof NAMES / sizeof *NAMES; i++) {
+        uint32_t result = d.read9<uint32_t>(0x02300100 + i * 4);
+        std::printf("  %-36s %s\n", NAMES[i], result == 1 ? "ok" : result == 0 ? "NOT RUN" : "FAILED");
+        CHECK(result == 1);
+    }
+}
+
 }  // namespace
 
 void run_nds_tests() {
     test_memory_map();
     test_hello_rom();
+    test_systest_rom();
 }

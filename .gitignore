@@ -7,3 +7,7 @@ roms/
 bios/
 *.bin
 !tools/homebrew/hello.nds
+!tools/homebrew/systest.nds
+*.zip
+*.7z
+*.rar

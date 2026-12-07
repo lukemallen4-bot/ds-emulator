@@ -1,4 +1,5 @@
 #include "ds/nds.h"
+#include "ds/hle_bios_stub.h"
 #include <cstdio>
 #include <cstring>
 
@@ -10,18 +11,6 @@ namespace {
 // C++ way to do an unaligned load; the compiler turns it into one move.)
 template <typename T> T load(const uint8_t* p) { T v; std::memcpy(&v, p, sizeof(T)); return v; }
 template <typename T> void store(uint8_t* p, T v) { std::memcpy(p, &v, sizeof(T)); }
-
-// Pick one byte out of a register, given the byte's I/O address.
-uint8_t byte32(uint32_t reg, uint32_t addr) { return uint8_t(reg >> (8 * (addr & 3))); }
-uint8_t byte16(uint32_t reg, uint32_t addr) { return uint8_t(reg >> (8 * (addr & 1))); }
-template <typename R> void set_byte32(R& reg, uint32_t addr, uint8_t v) {
-    uint32_t shift = 8 * (addr & 3);
-    reg = R((reg & ~(R(0xFF) << shift)) | (R(v) << shift));
-}
-template <typename R> void set_byte16(R& reg, uint32_t addr, uint8_t v) {
-    uint32_t shift = 8 * (addr & 1);
-    reg = R((reg & ~(R(0xFF) << shift)) | (R(v) << shift));
-}
 
 // DS colours are 15-bit: 5 bits each of red, green, blue ("BGR555").
 uint32_t bgr555_to_argb(uint16_t c) {
@@ -72,10 +61,22 @@ std::string Nds::load_rom(const std::vector<uint8_t>& rom) {
     for (auto* mem : { &main_ram_, &shared_wram_, &arm7_wram_, &itcm_, &dtcm_, &palette_, &oam_ })
         std::fill(mem->begin(), mem->end(), 0);
     for (auto& bank : vram_) std::fill(bank.begin(), bank.end(), 0);
-    dispcnt_a_ = dispcnt_b_ = 0; dispstat9_ = dispstat7_ = 0; vcount_ = 0;
+    dispcnt_a_ = dispcnt_b_ = 0; vcount_ = 0; hblank_ = false;
     vramcnt_.fill(0); keys_ = 0;
-    ime9_ = ie9_ = if9_ = ime7_ = ie7_ = if7_ = 0;
+    for (CpuHw& h : hw_) h = CpuHw{};
+    romctrl_ = 0; auxspicnt_ = 0; cart_cmd_.fill(0); cart_data_.clear(); cart_pos_ = 0;
     logged_.clear(); log_budget_ = 60;
+    arm9.halted = arm7.halted = false;
+    intr_waiting_[0] = intr_waiting_[1] = false;
+    arm9.irq_line = arm9.wake_line = arm7.irq_line = arm7.wake_line = false;
+
+    // Our replacement BIOS: exception vectors + IRQ dispatcher (the BIOS
+    // calls themselves are done in C++ - see hle_bios.cpp).
+    std::fill(bios9_.begin(), bios9_.end(), 0);
+    std::fill(bios7_.begin(), bios7_.end(), 0);
+    std::memcpy(bios9_.data(), HLE_BIOS9_STUB, sizeof HLE_BIOS9_STUB);
+    std::memcpy(bios7_.data(), HLE_BIOS7_STUB, sizeof HLE_BIOS7_STUB);
+    rom_ = rom;
     arm9.reset(0xFFFF0000);  // ARM9 BIOS lives at the top of memory
     arm7.reset(0x00000000);
 
@@ -84,6 +85,8 @@ std::string Nds::load_rom(const std::vector<uint8_t>& rom) {
     wramcnt_ = 3;
     powcnt1_ = 0x820F;
     powcnt2_ = 0x0001;
+    exmemcnt_ = 0x6000;           // ARM9 owns the cartridge slot
+    postflg_[0] = postflg_[1] = 1;  // "boot finished"
 
     // Copy each CPU's program from the file into RAM.
     for (uint32_t i = 0; i < h.arm9.size; i++)
@@ -101,6 +104,22 @@ std::string Nds::load_rom(const std::vector<uint8_t>& rom) {
     write9<uint16_t>(0x027FFC10, 0x5835);
     write9<uint16_t>(0x027FFC40, 0x0001);    // "booted from cartridge"
 
+    // The firmware's user settings (name, language, touchscreen calibration),
+    // which the BIOS copies to RAM at 0x027FFC80. Games read these.
+    const uint32_t us = 0x027FFC80;
+    write9<uint16_t>(us + 0x00, 5);                     // settings version
+    write9<uint8_t>(us + 0x02, 4);                      // favourite colour
+    write9<uint8_t>(us + 0x03, 1); write9<uint8_t>(us + 0x04, 1);  // birthday: 1 Jan
+    const char name[] = "DS";
+    for (uint32_t i = 0; i < 2; i++) write9<uint16_t>(us + 0x06 + i * 2, uint16_t(name[i]));
+    write9<uint16_t>(us + 0x1A, 2);                     // name length
+    // Touchscreen calibration: two reference points (raw ADC value -> pixel).
+    write9<uint16_t>(us + 0x58, 0x0200); write9<uint16_t>(us + 0x5A, 0x0200);
+    write9<uint8_t>(us + 0x5C, 0x20);    write9<uint8_t>(us + 0x5D, 0x20);
+    write9<uint16_t>(us + 0x5E, 0x0E00); write9<uint16_t>(us + 0x60, 0x0800);
+    write9<uint8_t>(us + 0x62, 0xE0);    write9<uint8_t>(us + 0x63, 0xA0);
+    write9<uint16_t>(us + 0x64, 0x0001);                // language: English
+
     // ARM9 memory setup as the BIOS leaves it: DTCM (16 KB) at 0x03000000,
     // ITCM at 0, both switched on, exception vectors high (0xFFFF0000).
     arm9.cp15.write(9, 1, 0, 0x0300000A);                          // DTCM region
@@ -117,18 +136,9 @@ std::string Nds::load_rom(const std::vector<uint8_t>& rom) {
     setup(arm9, h.arm9.entry, 0x03003FC0, 0x03003F80, 0x03002F7C);
     setup(arm7, h.arm7.entry, 0x0380FFC0, 0x0380FF80, 0x0380FD80);
 
-    // No BIOS yet: catch BIOS calls (SWI), report each one once, and skip it.
-    // Step 3b/5 will either run a real BIOS dump or emulate the calls.
-    auto swi_logger = [this](const char* cpu) {
-        return [this, cpu](uint32_t number) {
-            uint64_t key = (uint64_t(cpu[3]) << 40) | (1ull << 36) | number;
-            if (logged_.insert(key).second && log_budget_-- > 0)
-                std::fprintf(stderr, "[%s] BIOS call SWI 0x%02X isn't emulated yet (skipped)\n", cpu, number);
-            return true;
-        };
-    };
-    arm9.swi_hook = swi_logger("ARM9");
-    arm7.swi_hook = swi_logger("ARM7");
+    // BIOS calls go to our C++ versions.
+    arm9.swi_hook = [this](uint32_t n) { return hle_swi(0, n); };
+    arm7.swi_hook = [this](uint32_t n) { return hle_swi(1, n); };
 
     header = h;
     stop_reason.clear();
@@ -144,25 +154,53 @@ std::string Nds::load_rom(const std::vector<uint8_t>& rom) {
 void Nds::run_frame() {
     if (!rom_loaded_) return;
     for (int line = 0; line < LINES_PER_FRAME; line++) {
-        vcount_ = uint16_t(line);
-        if (line == SCREEN_H) render_screens();  // VBlank starts: picture is finished
-        // Take turns in small slices, so the two CPUs stay roughly in step.
-        for (int done = 0; done < ARM9_STEPS_PER_LINE; done += 64) {
-            run_cpu(arm9, stopped9_, "ARM9", 64);
-            run_cpu(arm7, stopped7_, "ARM7", 32);
+        start_line(line);
+        // Run the line in small slices, taking turns, so the two CPUs (and
+        // the timers) stay roughly in step with each other.
+        for (int slice = 0; slice < SLICES_PER_LINE; slice++) {
+            if (slice == HBLANK_SLICE) {  // HBlank: the end-of-line pause
+                hblank_ = true;
+                for (int c = 0; c < 2; c++)
+                    if (hw_[c].dispstat & 0x10) raise_irq(c, IrqHBlank);
+                if (line < SCREEN_H) trigger_dma(0, DmaTiming::HBlank);
+            }
+            run_cpu(arm9, stopped9_, "ARM9", ARM9_STEPS_PER_SLICE);
+            run_cpu(arm7, stopped7_, "ARM7", ARM7_STEPS_PER_SLICE);
+            // Share the line's 2130 bus cycles out evenly over the slices.
+            uint32_t cycles = uint32_t(CYCLES_PER_LINE * (slice + 1) / SLICES_PER_LINE -
+                                       CYCLES_PER_LINE * slice / SLICES_PER_LINE);
+            run_timers(0, cycles);
+            run_timers(1, cycles);
         }
     }
     frame_count++;
 }
 
+// Things that happen as each new scanline starts.
+void Nds::start_line(int line) {
+    vcount_ = uint16_t(line);
+    hblank_ = false;
+    for (int c = 0; c < 2; c++) {
+        uint16_t ds = hw_[c].dispstat;
+        uint16_t target = uint16_t((ds >> 8) | ((ds & 0x80) << 1));
+        if ((ds & 0x20) && line == target) raise_irq(c, IrqVCount);
+    }
+    if (line == SCREEN_H) {  // VBlank starts: the picture is finished
+        render_screens();
+        for (int c = 0; c < 2; c++) {
+            if (hw_[c].dispstat & 0x08) raise_irq(c, IrqVBlank);
+            trigger_dma(c, DmaTiming::VBlank);
+        }
+    }
+}
+
 void Nds::run_cpu(ArmCpu& cpu, bool& stopped, const char* name, int steps) {
     if (stopped) return;
-    const uint32_t exceptions_before = cpu.exception_count;
+    const uint32_t faults_before = cpu.fault_count;
     bool ok = cpu.run(steps);
-    // With no BIOS loaded, any exception (undefined instruction, bad memory
-    // access) means the game crashed - stop and say where, rather than run
-    // on through empty memory. (SWIs don't count: swi_hook handles them.)
-    if (ok && cpu.exception_count == exceptions_before) return;
+    // An undefined instruction or abort means the game crashed - stop and
+    // say where, rather than run on through the BIOS's dead-end handler.
+    if (ok && cpu.fault_count == faults_before) return;
     char msg[160];
     if (!ok)
         std::snprintf(msg, sizeof msg, "%s stopped at 0x%08X: instruction 0x%08X isn't emulated",
@@ -223,12 +261,11 @@ template <typename T> T Nds::read9(uint32_t addr) {
     case 0x02: return load<T>(&main_ram_[addr & 0x3FFFFF]);
     case 0x03: if (uint8_t* p = shared_wram9(addr)) return load<T>(p); return 0;
     case 0x04: {
-        // Games poll VCOUNT and the buttons constantly: answer those directly.
-        if (sizeof(T) == 2 && addr == 0x04000006) return T(vcount_);
-        if (sizeof(T) == 2 && addr == 0x04000130) return T(~keys_ & 0x3FF);
-        uint32_t v = 0;
-        for (uint32_t i = 0; i < sizeof(T); i++) v |= uint32_t(io_read9(addr + i)) << (8 * i);
-        return T(v);
+        T v;
+        if (io_read_special<T>(0, addr, v)) return v;
+        uint32_t bytes = 0;
+        for (uint32_t i = 0; i < sizeof(T); i++) bytes |= uint32_t(io_read(0, addr + i)) << (8 * i);
+        return T(bytes);
     }
     case 0x05: return load<T>(&palette_[addr & 0x7FF]);
     case 0x06: if (uint8_t* p = vram9(addr)) return load<T>(p); return 0;
@@ -252,7 +289,8 @@ template <typename T> void Nds::write9(uint32_t addr, T value) {
     case 0x02: store<T>(&main_ram_[addr & 0x3FFFFF], value); return;
     case 0x03: if (uint8_t* p = shared_wram9(addr)) store<T>(p, value); return;
     case 0x04:
-        for (uint32_t i = 0; i < sizeof(T); i++) io_write9(addr + i, uint8_t(uint32_t(value) >> (8 * i)));
+        if (io_write_special<T>(0, addr, value)) return;
+        for (uint32_t i = 0; i < sizeof(T); i++) io_write(0, addr + i, uint8_t(uint32_t(value) >> (8 * i)));
         return;
     case 0x05: if (!byte) store<T>(&palette_[addr & 0x7FF], value); return;
     case 0x06: if (!byte) if (uint8_t* p = vram9(addr)) store<T>(p, value); return;
@@ -293,7 +331,7 @@ uint8_t* Nds::vram9(uint32_t addr) {
                 return &vram_[i][offset - VRAM_LCDC_OFFSET[i]];
         return nullptr;
     }
-    unhandled("ARM9", "VRAM area (Step 4)", addr & 0xFFF00000u);
+    unhandled(0, "VRAM area (Step 4)", addr & 0xFFF00000u);
     return nullptr;
 }
 
@@ -313,13 +351,13 @@ template <typename T> T Nds::read7(uint32_t addr) {
             if (uint8_t* p = shared_wram7(addr)) return load<T>(p);
         return load<T>(&arm7_wram_[addr & 0xFFFF]);
     case 0x04: {
-        if (sizeof(T) == 2 && addr == 0x04000006) return T(vcount_);
-        if (sizeof(T) == 2 && addr == 0x04000130) return T(~keys_ & 0x3FF);
-        uint32_t v = 0;
-        for (uint32_t i = 0; i < sizeof(T); i++) v |= uint32_t(io_read7(addr + i)) << (8 * i);
-        return T(v);
+        T v;
+        if (io_read_special<T>(1, addr, v)) return v;
+        uint32_t bytes = 0;
+        for (uint32_t i = 0; i < sizeof(T); i++) bytes |= uint32_t(io_read(1, addr + i)) << (8 * i);
+        return T(bytes);
     }
-    case 0x06: unhandled("ARM7", "VRAM (Step 4)", addr & 0xFFF00000u); return 0;
+    case 0x06: unhandled(1, "VRAM (Step 4)", addr & 0xFFF00000u); return 0;
     case 0x08: case 0x09: case 0x0A: return T(~T(0));
     default: return 0;
     }
@@ -335,126 +373,12 @@ template <typename T> void Nds::write7(uint32_t addr, T value) {
         store<T>(&arm7_wram_[addr & 0xFFFF], value);
         return;
     case 0x04:
-        for (uint32_t i = 0; i < sizeof(T); i++) io_write7(addr + i, uint8_t(uint32_t(value) >> (8 * i)));
+        if (io_write_special<T>(1, addr, value)) return;
+        for (uint32_t i = 0; i < sizeof(T); i++) io_write(1, addr + i, uint8_t(uint32_t(value) >> (8 * i)));
         return;
-    case 0x06: unhandled("ARM7", "VRAM (Step 4)", addr & 0xFFF00000u); return;
+    case 0x06: unhandled(1, "VRAM (Step 4)", addr & 0xFFF00000u); return;
     default: return;
     }
-}
-
-// ===========================================================================
-// I/O registers. Handled one byte at a time: a 32-bit write to 0x04000240
-// is four byte writes (VRAMCNT A, B, C, D), just like on the hardware.
-// ===========================================================================
-void Nds::unhandled(const char* cpu, const char* what, uint32_t addr) {
-    uint64_t key = (uint64_t(cpu[3]) << 40) | (uint64_t(what[0]) << 32) | (addr & ~3u);
-    if (!logged_.insert(key).second) return;
-    if (log_budget_ > 0)
-        std::fprintf(stderr, "[%s] %s at 0x%08X isn't emulated yet\n", cpu, what, addr & ~3u);
-    else if (log_budget_ == 0)
-        std::fprintf(stderr, "(more unemulated hardware accesses not shown)\n");
-    log_budget_--;
-}
-
-// Registers both CPUs have (each CPU has its own DISPSTAT settings).
-uint8_t Nds::io_common_read(uint32_t addr, uint16_t dispstat, bool& handled) {
-    handled = true;
-    switch (addr) {
-    case 0x04000004: case 0x04000005: {  // DISPSTAT
-        uint16_t target = uint16_t((dispstat >> 8) | ((dispstat & 0x80) << 1));
-        uint16_t v = dispstat & 0xFFB8;  // the settable bits
-        if (vcount_ >= SCREEN_H && vcount_ != LINES_PER_FRAME - 1) v |= 1;  // in VBlank
-        if (vcount_ == target) v |= 4;                                     // VCOUNT match
-        return byte16(v, addr);
-    }
-    case 0x04000006: case 0x04000007: return byte16(vcount_, addr);       // VCOUNT
-    case 0x04000130: case 0x04000131: return byte16(~keys_ & 0x3FF, addr); // KEYINPUT
-    default: handled = false; return 0;
-    }
-}
-
-uint8_t Nds::io_read9(uint32_t addr) {
-    bool handled;
-    uint8_t v = io_common_read(addr, dispstat9_, handled);
-    if (handled) return v;
-    switch (addr & ~3u) {
-    case 0x04000000: return byte32(dispcnt_a_, addr);
-    case 0x04001000: return byte32(dispcnt_b_, addr);
-    case 0x04000208: return byte32(ime9_, addr);
-    case 0x04000210: return byte32(ie9_, addr);
-    case 0x04000214: return byte32(if9_, addr);
-    case 0x04000240: return vramcnt_[addr & 3];          // VRAMCNT A-D
-    case 0x04000244:
-        if (addr == 0x04000247) return wramcnt_;
-        return vramcnt_[4 + (addr & 3)];                 // VRAMCNT E-G
-    case 0x04000248:
-        if (addr <= 0x04000249) return vramcnt_[7 + (addr & 1)];  // VRAMCNT H-I
-        break;
-    case 0x04000304: return byte16(powcnt1_, addr);
-    }
-    unhandled("ARM9", "I/O read", addr);
-    return 0;
-}
-
-void Nds::io_write9(uint32_t addr, uint8_t value) {
-    switch (addr & ~3u) {
-    case 0x04000000: set_byte32(dispcnt_a_, addr, value); return;
-    case 0x04000004:
-        if (addr == 0x04000004) { dispstat9_ = uint16_t((dispstat9_ & 0xFF00) | (value & 0xB8)); return; }
-        if (addr == 0x04000005) { dispstat9_ = uint16_t((dispstat9_ & 0x00FF) | (value << 8)); return; }
-        return;  // VCOUNT is read-only
-    case 0x04001000: set_byte32(dispcnt_b_, addr, value); return;
-    case 0x04000208: if (addr == 0x04000208) ime9_ = value & 1; return;
-    case 0x04000210: set_byte32(ie9_, addr, value); return;
-    case 0x04000214: if9_ &= ~(uint32_t(value) << (8 * (addr & 3))); return;  // write 1 to clear
-    case 0x04000240: vramcnt_[addr & 3] = value; return;
-    case 0x04000244:
-        if (addr == 0x04000247) wramcnt_ = value & 3;
-        else vramcnt_[4 + (addr & 3)] = value;
-        return;
-    case 0x04000248:
-        if (addr <= 0x04000249) { vramcnt_[7 + (addr & 1)] = value; return; }
-        break;
-    case 0x04000304: set_byte16(powcnt1_, addr, value); powcnt1_ &= 0x820F; return;
-    }
-    unhandled("ARM9", "I/O write", addr);
-}
-
-uint8_t Nds::io_read7(uint32_t addr) {
-    bool handled;
-    uint8_t v = io_common_read(addr, dispstat7_, handled);
-    if (handled) return v;
-    switch (addr & ~3u) {
-    case 0x04000134:
-        if (addr >= 0x04000136) {  // EXTKEYIN: X, Y, and the pen / hinge
-            uint32_t ext = 0x007F;  // bit 6 = 1: pen not touching; bit 7 = 0: lid open
-            if (keys_ & KeyX) ext &= ~1u;
-            if (keys_ & KeyY) ext &= ~2u;
-            return byte16(ext, addr);
-        }
-        break;
-    case 0x04000208: return byte32(ime7_, addr);
-    case 0x04000210: return byte32(ie7_, addr);
-    case 0x04000214: return byte32(if7_, addr);
-    case 0x04000240: if (addr == 0x04000241) return wramcnt_; break;  // WRAMSTAT
-    case 0x04000304: return byte16(powcnt2_, addr);
-    }
-    unhandled("ARM7", "I/O read", addr);
-    return 0;
-}
-
-void Nds::io_write7(uint32_t addr, uint8_t value) {
-    switch (addr & ~3u) {
-    case 0x04000004:
-        if (addr == 0x04000004) { dispstat7_ = uint16_t((dispstat7_ & 0xFF00) | (value & 0xB8)); return; }
-        if (addr == 0x04000005) { dispstat7_ = uint16_t((dispstat7_ & 0x00FF) | (value << 8)); return; }
-        return;
-    case 0x04000208: if (addr == 0x04000208) ime7_ = value & 1; return;
-    case 0x04000210: set_byte32(ie7_, addr, value); return;
-    case 0x04000214: if7_ &= ~(uint32_t(value) << (8 * (addr & 3))); return;
-    case 0x04000304: set_byte16(powcnt2_, addr, value); powcnt2_ &= 0x0003; return;
-    }
-    unhandled("ARM7", "I/O write", addr);
 }
 
 // The CPUs' buses just forward to the right memory map.
