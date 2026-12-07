@@ -14,16 +14,19 @@ Warm-up project: [chip8](https://github.com/lukemallen4-bot/chip8).
 - [ ] Step 7 – Steam Deck packaging
 
 ## Build (Windows)
-Needs: Visual Studio 2022 Community with **Desktop development with C++**
-(includes CMake). SDL2 is downloaded automatically on the first build.
+Needs: Visual Studio 2026 (or 2022) with **Desktop development with C++**
+(includes CMake and Ninja). SDL2 is downloaded automatically on the first build.
+Uses Ninja instead of MSBuild — faster, and what VS Code's CMake Tools uses.
 
-Open **Developer PowerShell for VS 2022**, then:
+Open **Developer PowerShell for VS**, switch to the 64-bit compiler, then build:
 ```
+& "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64
 cd C:\ds-emulator
-cmake -S . -B build
-cmake --build build --config Release
-.\build\Release\ds_emulator.exe
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release   # first time only
+cmake --build build
+.\build\ds_emulator.exe
 ```
+After the first time, only `cmake --build build` is needed to rebuild.
 
 ## Build (Linux / Steam Deck)
 ```
