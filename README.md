@@ -8,7 +8,7 @@ Warm-up project: [chip8](https://github.com/lukemallen4-bot/chip8).
 - [x] Step 1 – ARM CPU core: registers, flags, modes, condition codes, instruction decoding
 - [ ] Step 2 – Executing instructions
   - [x] 2a – execution loop, ALU + barrel shifter, MRS/MSR, branches, SWI/undefined
-  - [ ] 2b – loads/stores, multiplies, swap, ARM9 DSP extras
+  - [x] 2b – loads/stores, multiplies, swap, ARM9 DSP extras, CP15
   - [ ] 2c – Thumb (16-bit) instructions
   - [ ] 2d – verify against test ROMs
 - [ ] Step 3 – DS memory map, both CPUs (ARM9 + ARM7), BIOS, boot

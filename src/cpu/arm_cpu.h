@@ -7,6 +7,7 @@
 #pragma once
 
 #include "cpu/bus.h"
+#include "cpu/cp15.h"
 #include <array>
 #include <cstdint>
 
@@ -59,6 +60,7 @@ public:
     std::array<uint32_t, 16> r{};
 
     Bus* bus = nullptr;  // must be set before step()
+    Cp15 cp15;           // ARM9 only - the ARM7 has no CP15
 
     // Power-on state: Supervisor mode, IRQ+FIQ off, ARM state, PC at the vector.
     // ARM7 resets to 0x00000000, ARM9 to 0xFFFF0000. Exception vectors
@@ -105,6 +107,21 @@ private:
     void exec_branch_exchange(uint32_t op, bool link);
     void exec_blx_immediate(uint32_t op);
     void exec_clz(uint32_t op);
+    void exec_coprocessor_register(uint32_t op);
+    // arm_exec_memory.cpp
+    void exec_single_transfer(uint32_t op);
+    void exec_halfword_transfer(uint32_t op);
+    void exec_block_transfer(uint32_t op);
+    void exec_swap(uint32_t op);
+    uint32_t load32_rotated(uint32_t addr);
+    uint32_t load16(uint32_t addr);
+    uint32_t load16_signed(uint32_t addr);
+    void load_pc(uint32_t value);  // LDR/LDM into PC (ARM9 can switch to Thumb)
+    // arm_exec_multiply.cpp
+    void exec_multiply(uint32_t op);
+    void exec_multiply_long(uint32_t op);
+    void exec_saturating(uint32_t op);
+    void exec_signed_multiply16(uint32_t op);
     void enter_exception(Mode m, uint32_t vector_offset);
     void write_pc(uint32_t addr);  // jump: aligns the address, ends the step
 

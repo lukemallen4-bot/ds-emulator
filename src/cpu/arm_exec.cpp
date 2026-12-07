@@ -1,103 +1,21 @@
-// ARM instruction execution - Step 2a.
-// Covered: the ALU (data processing) + barrel shifter, MRS/MSR, B/BL/BX/BLX,
-// CLZ, SWI and undefined-instruction exceptions.
-// Coming in 2b: loads/stores, multiplies, swap, DSP extras. 2c: Thumb.
+// ARM instruction execution: the fetch/execute loop, ALU (data processing),
+// MRS/MSR, branches, CLZ, exceptions and the CP15 coprocessor.
+// Loads/stores are in arm_exec_memory.cpp, multiplies in arm_exec_multiply.cpp.
 
 #include "cpu/arm_cpu.h"
+#include "cpu/arm_alu.h"
 #include "cpu/arm_decode.h"
 #include <bit>
 
 namespace ds {
 
-namespace {
-
-bool bit(uint32_t v, uint32_t n) { return ((v >> n) & 1) != 0; }
-
-// ---------------------------------------------------------------------------
-// The barrel shifter. Almost every ARM instruction can shift its second
-// operand for free on the way into the ALU. The bit shifted out last becomes
-// the "shifter carry", which logical instructions (AND, MOV, ...) put in C.
-//
-// type: 0 = LSL (shift left), 1 = LSR (shift right, fill 0),
-//       2 = ASR (shift right, copy sign bit), 3 = ROR (rotate right)
-// ---------------------------------------------------------------------------
-
-// Shift amount written in the instruction (0-31). Amount 0 has special
-// meanings, because "LSR #0" would be pointless: it means LSR #32, ASR #32,
-// and ROR #0 means RRX (rotate right by one THROUGH the carry flag).
-uint32_t shift_by_immediate(uint32_t type, uint32_t v, uint32_t amount, bool& carry) {
-    switch (type) {
-    case 0:  // LSL
-        if (amount == 0) return v;  // plain register, carry unchanged
-        carry = bit(v, 32 - amount);
-        return v << amount;
-    case 1:  // LSR
-        if (amount == 0) { carry = bit(v, 31); return 0; }  // LSR #32
-        carry = bit(v, amount - 1);
-        return v >> amount;
-    case 2:  // ASR
-        if (amount == 0) { carry = bit(v, 31); return carry ? 0xFFFFFFFFu : 0; }  // ASR #32
-        carry = bit(v, amount - 1);
-        return static_cast<uint32_t>(static_cast<int32_t>(v) >> amount);
-    default: {  // ROR
-        if (amount == 0) {  // RRX
-            uint32_t old_carry = carry ? 1u : 0u;
-            carry = bit(v, 0);
-            return (old_carry << 31) | (v >> 1);
-        }
-        carry = bit(v, amount - 1);
-        return std::rotr(v, static_cast<int>(amount));
-    }
-    }
-}
-
-// Shift amount taken from a register (bottom 8 bits, so 0-255). Here 0 really
-// means "no shift", and amounts of 32+ follow their own rules.
-uint32_t shift_by_register(uint32_t type, uint32_t v, uint32_t amount, bool& carry) {
-    if (amount == 0) return v;
-    switch (type) {
-    case 0:  // LSL
-        if (amount < 32) { carry = bit(v, 32 - amount); return v << amount; }
-        carry = (amount == 32) && bit(v, 0);
-        return 0;
-    case 1:  // LSR
-        if (amount < 32) { carry = bit(v, amount - 1); return v >> amount; }
-        carry = (amount == 32) && bit(v, 31);
-        return 0;
-    case 2:  // ASR
-        if (amount < 32) {
-            carry = bit(v, amount - 1);
-            return static_cast<uint32_t>(static_cast<int32_t>(v) >> amount);
-        }
-        carry = bit(v, 31);
-        return carry ? 0xFFFFFFFFu : 0;
-    default: {  // ROR
-        amount &= 31;
-        if (amount == 0) { carry = bit(v, 31); return v; }  // ROR by 32, 64, ...
-        carry = bit(v, amount - 1);
-        return std::rotr(v, static_cast<int>(amount));
-    }
-    }
-}
-
-// a + b + carry_in, reporting the carry (unsigned overflow) and
-// overflow (signed overflow) flags. Subtraction reuses this:
-// a - b  ==  a + ~b + 1, and then C=1 means "no borrow".
-uint32_t add_with_flags(uint32_t a, uint32_t b, uint32_t carry_in, bool& c, bool& v) {
-    uint64_t wide = uint64_t(a) + b + carry_in;
-    uint32_t result = static_cast<uint32_t>(wide);
-    c = (wide >> 32) != 0;
-    // Signed overflow: a and b had the same sign, but the result doesn't.
-    v = bit(~(a ^ b) & (a ^ result), 31);
-    return result;
-}
-
-}  // namespace
+using namespace alu;
 
 // ---------------------------------------------------------------------------
 
 bool ArmCpu::step() {
-    if (thumb()) return false;  // Thumb execution arrives in Step 2c
+    if (cp15.halted) return true;  // asleep until an interrupt (Step 5)
+    if (thumb()) return false;     // Thumb execution arrives in Step 2c
 
     pc_ = r[15];
     uint32_t op = bus->read32(pc_ & ~3u);
@@ -144,10 +62,23 @@ bool ArmCpu::execute_arm(uint32_t op) {
     case ArmOp::BranchLinkExchangeImm: exec_blx_immediate(op); return true;
     case ArmOp::CountLeadingZeros:     exec_clz(op); return true;
     case ArmOp::Preload:               return true;  // cache hint - nothing to do
+    case ArmOp::SingleDataTransfer:    exec_single_transfer(op); return true;
+    case ArmOp::HalfwordTransfer:      exec_halfword_transfer(op); return true;
+    case ArmOp::BlockDataTransfer:     exec_block_transfer(op); return true;
+    case ArmOp::Swap:                  exec_swap(op); return true;
+    case ArmOp::Multiply:              exec_multiply(op); return true;
+    case ArmOp::MultiplyLong:          exec_multiply_long(op); return true;
+    case ArmOp::Saturating:            exec_saturating(op); return true;
+    case ArmOp::SignedMultiply16:      exec_signed_multiply16(op); return true;
+    case ArmOp::CoprocRegisterTransfer: exec_coprocessor_register(op); return true;
+    case ArmOp::Breakpoint:            enter_exception(Mode::Abort, 0x0C); return true;
     case ArmOp::SoftwareInterrupt:     enter_exception(Mode::Supervisor, 0x08); return true;
+    // The DS has no coprocessors that use LDC/STC/CDP, so those are undefined.
+    case ArmOp::CoprocDataTransfer:
+    case ArmOp::CoprocDataOperation:
     case ArmOp::Undefined:             enter_exception(Mode::Undefined, 0x04); return true;
-    default:                           return false;  // not emulated yet
     }
+    return false;
 }
 
 void ArmCpu::write_pc(uint32_t addr) {
@@ -307,6 +238,27 @@ void ArmCpu::exec_blx_immediate(uint32_t op) {
 // CLZ Rd, Rm (ARM9): count leading zero bits. Handy for division routines.
 void ArmCpu::exec_clz(uint32_t op) {
     r[(op >> 12) & 0xF] = static_cast<uint32_t>(std::countl_zero(r[op & 0xF]));
+}
+
+// MRC / MCR: move a value between an ARM register and a coprocessor.
+// Only the ARM9's CP15 exists; anything else is an undefined instruction.
+void ArmCpu::exec_coprocessor_register(uint32_t op) {
+    uint32_t cp = (op >> 8) & 0xF;
+    if (arch_ != ArmArch::ARMv5TE || cp != 15) {
+        enter_exception(Mode::Undefined, 0x04);
+        return;
+    }
+    uint32_t crn = (op >> 16) & 0xF, rd = (op >> 12) & 0xF;
+    uint32_t opc2 = (op >> 5) & 7, crm = op & 0xF;
+    if (bit(op, 20)) {  // MRC: coprocessor -> ARM register
+        uint32_t value = cp15.read(crn, crm, opc2);
+        if (rd == 15) cpsr_ = (cpsr_ & 0x0FFFFFFF) | (value & 0xF0000000);  // into flags
+        else r[rd] = value;
+    } else {            // MCR: ARM register -> coprocessor
+        cp15.write(crn, crm, opc2, rd == 15 ? r[15] + 4 : r[rd]);
+        if (crn == 1)   // control bit 13 moves the exception vectors
+            exception_base_ = bit(cp15.control, 13) ? 0xFFFF0000u : 0;
+    }
 }
 
 }  // namespace ds

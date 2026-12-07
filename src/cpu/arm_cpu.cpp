@@ -12,6 +12,7 @@ void ArmCpu::reset(uint32_t reset_vector) {
     cpsr_ = static_cast<uint32_t>(Mode::Supervisor) | psr::I | psr::F;
     r[15] = reset_vector;
     exception_base_ = reset_vector;
+    cp15 = Cp15{};
 }
 
 ArmCpu::Bank ArmCpu::bank_of(Mode m) {

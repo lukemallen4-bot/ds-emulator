@@ -23,6 +23,9 @@ add_library(ds_core STATIC
   src/cpu/arm_cpu.cpp
   src/cpu/arm_decode.cpp
   src/cpu/arm_exec.cpp
+  src/cpu/arm_exec_memory.cpp
+  src/cpu/arm_exec_multiply.cpp
+  src/cpu/cp15.cpp
 )
 target_include_directories(ds_core PUBLIC src)
 
@@ -36,6 +39,7 @@ add_executable(arm_tests
   tests/test_main.cpp
   tests/test_arm_cpu.cpp
   tests/test_arm_exec.cpp
+  tests/test_arm_memory.cpp
 )
 target_link_libraries(arm_tests PRIVATE ds_core)
 add_test(NAME arm_tests COMMAND arm_tests)
