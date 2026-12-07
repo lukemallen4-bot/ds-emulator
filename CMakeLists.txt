@@ -18,11 +18,27 @@ set(SDL_SHARED OFF CACHE BOOL "" FORCE)   # build SDL into our .exe - one file t
 set(SDL_STATIC ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(SDL2)
 
-add_executable(ds_emulator src/main.cpp)
-target_link_libraries(ds_emulator PRIVATE SDL2::SDL2main SDL2::SDL2-static)
+# The emulator core (CPU, memory, ...) - no SDL, so it can be tested on its own.
+add_library(ds_core STATIC
+  src/cpu/arm_cpu.cpp
+  src/cpu/arm_decode.cpp
+)
+target_include_directories(ds_core PUBLIC src)
 
-if(MSVC)
-  target_compile_options(ds_emulator PRIVATE /W4)
-else()
-  target_compile_options(ds_emulator PRIVATE -Wall -Wextra)
-endif()
+# The window / front end.
+add_executable(ds_emulator src/main.cpp)
+target_link_libraries(ds_emulator PRIVATE ds_core SDL2::SDL2main SDL2::SDL2-static)
+
+# Tests: .\build\arm_tests.exe  or  ctest --test-dir build
+enable_testing()
+add_executable(arm_tests tests/test_arm_cpu.cpp)
+target_link_libraries(arm_tests PRIVATE ds_core)
+add_test(NAME arm_tests COMMAND arm_tests)
+
+foreach(t ds_core ds_emulator arm_tests)
+  if(MSVC)
+    target_compile_options(${t} PRIVATE /W4)
+  else()
+    target_compile_options(${t} PRIVATE -Wall -Wextra)
+  endif()
+endforeach()

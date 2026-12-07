@@ -1,0 +1,93 @@
+// ARM CPU core - Step 1: registers, status flags, modes, condition codes.
+//
+// The DS has two ARM processors:
+//   ARM9 (ARM946E-S, ARMv5TE) - runs the game, 3D, most logic
+//   ARM7 (ARM7TDMI,  ARMv4T)  - sound, touchscreen, Wi-Fi, power
+// They share almost the same instruction set, so one ArmCpu class serves both.
+// Step 1 has no instruction execution yet - that's Step 2.
+#pragma once
+
+#include <array>
+#include <cstdint>
+
+namespace ds {
+
+// Processor mode. The number is what sits in the low 5 bits of CPSR.
+// Each mode exists so an exception (interrupt, SWI, crash) can run with its
+// own stack pointer (r13) and return address (r14) without wrecking the game's.
+enum class Mode : uint8_t {
+    User       = 0x10,  // normal game code
+    Fiq        = 0x11,  // fast interrupt (also gets its own r8-r12)
+    Irq        = 0x12,  // normal interrupt (VBlank, timers, ...)
+    Supervisor = 0x13,  // SWI calls into the BIOS, and the mode after reset
+    Abort      = 0x17,  // bad memory access
+    Undefined  = 0x1B,  // unknown instruction
+    System     = 0x1F,  // privileged, but uses User's registers
+};
+
+// Bits in the CPSR (Current Program Status Register).
+namespace psr {
+constexpr uint32_t N = 1u << 31;  // Negative: result's top bit was 1
+constexpr uint32_t Z = 1u << 30;  // Zero: result was 0
+constexpr uint32_t C = 1u << 29;  // Carry: unsigned overflow / shifter carry-out
+constexpr uint32_t V = 1u << 28;  // oVerflow: signed overflow
+constexpr uint32_t Q = 1u << 27;  // sticky saturation flag (ARM9 only)
+constexpr uint32_t I = 1u << 7;   // 1 = IRQ disabled
+constexpr uint32_t F = 1u << 6;   // 1 = FIQ disabled
+constexpr uint32_t T = 1u << 5;   // 1 = Thumb state (16-bit instructions)
+constexpr uint32_t MODE_MASK = 0x1F;
+}
+
+// The top 4 bits of every ARM instruction: "only run me if..."
+enum class Cond : uint8_t {
+    EQ, NE, CS, CC, MI, PL, VS, VC, HI, LS, GE, LT, GT, LE, AL, NV,
+};
+
+class ArmCpu {
+public:
+    // The 16 registers the current mode can see. r13 = SP, r14 = LR, r15 = PC.
+    std::array<uint32_t, 16> r{};
+
+    // Power-on state: Supervisor mode, IRQ+FIQ off, ARM state, PC at the vector.
+    // ARM7 resets to 0x00000000, ARM9 to 0xFFFF0000.
+    void reset(uint32_t reset_vector);
+
+    uint32_t cpsr() const { return cpsr_; }
+    void set_cpsr(uint32_t value);  // swaps register banks if the mode changes
+
+    // Saved PSR: the CPSR as it was when this mode's exception hit.
+    // User/System have no SPSR; reading gives CPSR, writing is ignored.
+    uint32_t spsr() const;
+    void set_spsr(uint32_t value);
+
+    Mode mode() const { return static_cast<Mode>(cpsr_ & psr::MODE_MASK); }
+    void set_mode(Mode m);
+
+    bool n() const { return (cpsr_ & psr::N) != 0; }
+    bool z() const { return (cpsr_ & psr::Z) != 0; }
+    bool c() const { return (cpsr_ & psr::C) != 0; }
+    bool v() const { return (cpsr_ & psr::V) != 0; }
+    bool thumb() const { return (cpsr_ & psr::T) != 0; }
+    void set_flag(uint32_t bit, bool on) { cpsr_ = on ? (cpsr_ | bit) : (cpsr_ & ~bit); }
+    void set_nz(uint32_t result) {   // used by almost every ALU instruction
+        set_flag(psr::N, (result >> 31) != 0);
+        set_flag(psr::Z, result == 0);
+    }
+
+    // Does an instruction with this condition run, given the current flags?
+    bool condition_passed(uint32_t cond) const;
+
+private:
+    // Which set of banked registers each mode uses. User and System share one.
+    enum Bank { BankUsr, BankFiq, BankIrq, BankSvc, BankAbt, BankUnd, BankCount };
+    static Bank bank_of(Mode m);
+    void swap_banks(Mode from, Mode to);
+
+    uint32_t cpsr_ = 0;
+    std::array<uint32_t, 5> usr_r8_12_{};  // r8-r12 for every mode except FIQ
+    std::array<uint32_t, 5> fiq_r8_12_{};  // FIQ's private r8-r12
+    std::array<std::array<uint32_t, 2>, BankCount> r13_r14_{};  // SP, LR per bank
+    std::array<uint32_t, BankCount> spsr_{};
+};
+
+}  // namespace ds
